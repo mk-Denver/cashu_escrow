@@ -140,6 +140,42 @@ are verified against that public origin. `QUOTE_NETWORK_COST_SATS` is the exact
 network budget signed into new quotes. Cashu P2PK funding must have that exact
 input fee; Lightning returns unused budget when configured.
 
+## Common contract `pontmore/escrow-http@1`
+
+The published descriptor stays upstream-shaped. `service` contains only
+`schema`, and `service.schema.url` points at the contract OpenAPI whose
+`servers[0].url` is `SERVICE_BASE_URL`. The contract is advertised with:
+
+```text
+["t", "pontmore-contract:pontmore/escrow-http@1"]
+```
+
+beside the existing `pontmore-network:` tags. A generic client such as Pontpay
+selects this escrow from that descriptor, reads the operation prefix from
+`servers[0].url`, then calls `GET /interface` at that prefix for capabilities,
+auth, and `base_url`. Schema-only descriptors and the earlier contract-shaped
+descriptor revision still validate when a coordination pins them.
+
+Public reads, no NIP-98:
+
+- `GET {SERVICE_BASE_URL}/interface`
+- `GET {SERVICE_BASE_URL}/openapi.json`
+
+Every other baseline operation requires
+`Authorization: Nostr <base64 kind-27235 event>`. Funding instructions are
+NUT-11 P2PK locks. The Bitcoin provider first sets a refund target with
+`PUT /coordinations/{id}/refund-target`, then submits the locked token to
+`POST /coordinations/{id}/funding`. Recovery returns the refund or original
+token on `GET /coordinations/{id}/recovery`. Accepting participants can
+retrieve a quote with `GET /quotes/{digest}`. Cashu P2PK keys may be 64-hex
+x-only or 66-hex compressed.
+
+The previous provider-specific API stays at `/v1`: `POST /v1/quotes`,
+funding instructions, funding, payout, status, refund pickup, and
+`GET /v1/openapi.json`. Existing `/v1` clients keep using that schema.
+`SCHEMA_URL` should be `{SERVICE_BASE_URL}/openapi.json`. Loopback HTTP is
+accepted for local `SERVICE_BASE_URL`, schema, and mint URLs.
+
 ## Fees and expiry
 
 PIP-01 has no descriptor-level pricing policy. The service issues a signed,

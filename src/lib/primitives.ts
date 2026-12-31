@@ -98,6 +98,29 @@ export const HttpsUrl = z
   );
 
 /**
+ * Advertised service prefix: HTTPS anywhere, or HTTP on loopback for local
+ * development. No trailing slash — relative contract paths are appended.
+ */
+export const ServiceBaseUrl = z.string().refine((value) => {
+  if (value.endsWith('/')) return false;
+  const url = parseUrl(value);
+  if (url === null) return false;
+  if (url.protocol === 'https:') return true;
+  return url.protocol === 'http:' && isLoopbackHost(url.hostname);
+}, 'expected an https URL without a trailing slash (http only for loopback)');
+
+/**
+ * Schema artifact URL. HTTPS anywhere; HTTP only on loopback so a local
+ * operator can serve GET /openapi.json without a public certificate.
+ */
+export const SchemaArtifactUrl = z.string().refine((value) => {
+  const url = parseUrl(value);
+  if (url === null) return false;
+  if (url.protocol === 'https:') return true;
+  return url.protocol === 'http:' && isLoopbackHost(url.hostname);
+}, 'expected an https schema URL (http only for loopback)');
+
+/**
  * A URL with any credentials and query removed, safe to name in an error.
  * Falls back to a constant when the value will not parse.
  */

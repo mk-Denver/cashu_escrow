@@ -15,6 +15,7 @@ import { createRelayClient, type RelayClient } from '../lib/pontmore/relay.ts';
 import { PROFILE_ID } from '../lib/profiles/swap-v1.ts';
 import { EncryptedCustodyStore } from '../lib/store/store.ts';
 import { EncryptedOperatorStore } from '../lib/store/operator-store.ts';
+import { buildOpenApiDocument } from '../lib/contract/openapi.ts';
 import { EscrowHttpService, startHttpServer } from '../service/server.ts';
 import { Nip98Authenticator } from '../service/nip98.ts';
 import { CoordinationOperator } from './coordinator.ts';
@@ -58,6 +59,7 @@ try {
       releaseSafetyMarginSeconds: config.releaseSafetyMarginSeconds,
       minLocktimeSeconds: config.minLocktimeSeconds,
       quoteNetworkCostSats: config.quoteNetworkCostSats,
+      networks: ['cashu', 'lightning'],
       quote: {
         feesEnabled: config.feesEnabled,
         operatorFeeBps: config.operatorFeeBps,
@@ -78,6 +80,8 @@ try {
     authenticator: new Nip98Authenticator(operatorStore),
     serviceBaseUrl: config.serviceBaseUrl,
     openApi,
+    contractOpenApi: buildOpenApiDocument(config.serviceBaseUrl),
+    escrowPubkey: config.operatorSigner.pubkey,
     clock: now,
   });
   const server = await startHttpServer({

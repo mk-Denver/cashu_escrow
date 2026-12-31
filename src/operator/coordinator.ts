@@ -6,6 +6,21 @@ import type {
   SettlementPayout,
 } from '../lib/cashu/custody.ts';
 import {
+  FUNDING_CASHU_P2PK,
+  PAYOUT_BOLT11,
+  PAYOUT_CASHU_P2PK,
+} from '../lib/contract/ids.ts';
+import { isCashuPubkey, xOnly } from '../lib/cashu/keys.ts';
+import {
+  createSignedQuote as createContractSignedQuote,
+  parseQuoteRequest,
+  quoteCommitment as contractQuoteCommitment,
+  signedQuoteBytes,
+  verifySignedQuote as verifyContractSignedQuote,
+  type QuoteRequest as ContractQuoteRequest,
+  type SignedQuote as ContractSignedQuote,
+} from '../lib/cashu/contract-quotes.ts';
+import {
   createSignedQuote,
   quoteCommitment,
   verifySignedQuote,
@@ -45,8 +60,10 @@ import type { CustodyRecord, CustodyStore } from '../lib/store/store.ts';
 import type {
   OperatorStore,
   PayoutTarget,
+  RefundTarget,
 } from '../lib/store/operator-store.ts';
 import type { QuoteRequestBody } from '../service/schemas.ts';
+import { ESCROW_NETWORKS } from '../lib/pontmore/descriptor.ts';
 
 type Custody = Pick<
   CustodyEngine,
@@ -65,6 +82,31 @@ export type OperatorPolicy = {
   minLocktimeSeconds: number;
   quoteNetworkCostSats: number;
   quote: QuotePolicy;
+  networks?: readonly string[];
+};
+
+export type BoundCoordinationQuote = {
+  format: 'legacy' | 'contract';
+  expiresAt: number;
+  grossSats: number;
+  operatorFeeSats: number;
+  networkCostSats: number;
+  payoutSats: number;
+  payoutType: 'cashu_p2pk' | 'bolt11';
+  refundFeeMode: 'network_only' | 'full';
+  fundingCapability: string | null;
+  payoutCapability: string | null;
+};
+
+export type ContractCoordinationStatus = {
+  coordination_id: string;
+  profile: string;
+  state: string;
+  funding: 'unfunded' | 'pending' | 'partial' | 'secured';
+  payout_set: boolean;
+  terminal: boolean;
+  forked: boolean;
+  escrow_pubkey: string;
 };
 
 export type SafeCoordinationStatus = {
@@ -86,7 +128,7 @@ export type RefundPickup = {
 type Coordination = {
   rootEvent: NostrEvent;
   root: ValidatedRoot<SwapTerms>;
-  quote: SignedQuote;
+  quote: BoundCoordinationQuote;
   actions: Map<string, NostrEvent>;
   actionObservedAt: Map<string, number>;
   subscription: RelaySubscription;
@@ -225,7 +267,7 @@ export class CoordinationOperator {
     return {
       coordination_id: coordinationId,
       mint_url: this.#policy.mintUrl,
-      amount_sats: coordination.quote.quote.gross_sats,
+      amount_sats: coordination.quote.grossSats,
       operator_pubkey: this.#signer.pubkey,
       refund_pubkey: this.#roles(coordination).bitcoinProvider,
       locktime,
@@ -244,7 +286,7 @@ export class CoordinationOperator {
       this.#requireCaller(coordination, input.caller, [roles.bitcoinProvider]);
       const state = this.#requireAccepted(coordination, input.now);
       this.#requireLive(state, input.coordinationId);
-      const quote = coordination.quote.quote;
+      const quote = coordination.quote;
       const instructedLocktime = await this.#store.getOrCreateFundingLocktime(
         input.coordinationId
       );
@@ -263,9 +305,9 @@ export class CoordinationOperator {
           mintUrl: this.#policy.mintUrl,
           operatorPubkey: this.#signer.pubkey,
           providerPubkey: roles.bitcoinProvider,
-          grossSats: quote.gross_sats,
-          networkCostSats: quote.network_cost_sats,
-          payoutType: quote.payout_type,
+          grossSats: quote.grossSats,
+          networkCostSats: quote.networkCostSats,
+          payoutType: quote.payoutType,
           fiatConfirmBy: coordination.root.terms.deadlines.fiat_confirm_by,
           disputeWindowSeconds: this.#policy.disputeWindowSeconds,
           releaseSafetyMarginSeconds: this.#policy.releaseSafetyMarginSeconds,
@@ -289,7 +331,7 @@ export class CoordinationOperator {
       this.#requireCaller(coordination, input.caller, [roles.bitcoinRecipient]);
       const state = this.#requireAccepted(coordination, input.now);
       this.#requireLive(state, input.coordinationId);
-      if (input.payout.type !== coordination.quote.quote.payout_type) {
+      if (input.payout.type !== coordination.quote.payoutType) {
         throw new EscrowError(
           'custody_conflict',
           'payout type does not match the bound quote',
@@ -359,6 +401,482 @@ export class CoordinationOperator {
     });
   }
 
+  async createContractQuote(
+    request: unknown,
+    createdAt: number,
+    caller: string
+  ): Promise<string> {
+    let parsed: ContractQuoteRequest;
+    try {
+      parsed = parseQuoteRequest(request);
+    } catch {
+      throw new EscrowError('content_invalid', 'quote request is invalid');
+    }
+    const networks = this.#policy.networks ?? ESCROW_NETWORKS;
+    if (!networks.includes(parsed.network)) {
+      throw new EscrowError(
+        'content_invalid',
+        'quote network is not advertised'
+      );
+    }
+    if (parsed.funding_capability !== FUNDING_CASHU_P2PK) {
+      throw new EscrowError(
+        'content_invalid',
+        'funding capability is not advertised'
+      );
+    }
+    if (
+      parsed.payout_capability !== PAYOUT_CASHU_P2PK &&
+      parsed.payout_capability !== PAYOUT_BOLT11
+    ) {
+      throw new EscrowError(
+        'content_invalid',
+        'payout capability is not advertised'
+      );
+    }
+    const signed = createContractSignedQuote({
+      request: parsed,
+      policy: {
+        ...this.#policy.quote,
+        networks,
+        networkFeeSats: this.#policy.quoteNetworkCostSats,
+      },
+      signer: this.#signer,
+      createdAt,
+    });
+    await this.#store.putContractQuote(signed, caller, createdAt);
+    return Buffer.from(signedQuoteBytes(signed)).toString('utf8');
+  }
+
+  async getContractQuoteEnvelope(digest: string, now: number): Promise<string> {
+    if (!/^[0-9a-f]{64}$/.test(digest)) {
+      throw new EscrowError('coordination_not_found', 'quote is unknown');
+    }
+    const stored = await this.#store.getContractQuote(`sha256:${digest}`);
+    if (stored === undefined) {
+      throw new EscrowError('coordination_not_found', 'quote is unknown');
+    }
+    if (now >= stored.quote.quote.expires_at) {
+      throw new EscrowError('custody_conflict', 'quote is expired');
+    }
+    return stored.envelope;
+  }
+
+  async bindContract(input: {
+    root: NostrEvent;
+    descriptor: NostrEvent;
+    caller: string;
+    now: number;
+  }): Promise<ContractCoordinationStatus> {
+    if (this.#coordinations.has(input.root.id)) {
+      const existing = this.#requireCoordination(input.root.id);
+      this.#requireCaller(existing, input.caller, [
+        ...existing.root.roleOf.keys(),
+      ]);
+      return this.#contractStatus(existing, input.now);
+    }
+    const validated = validateRoot({
+      root: input.root,
+      descriptor: input.descriptor,
+      profile: swapV1,
+    });
+    if (!validated.ok) {
+      throw new EscrowError(
+        'content_invalid',
+        'coordination root failed validation',
+        { swapId: input.root.id }
+      );
+    }
+    if (!validated.value.roleOf.has(input.caller.toLowerCase())) {
+      throw new EscrowError(
+        'request_forbidden',
+        'caller is not bound by the coordination root',
+        { swapId: input.root.id }
+      );
+    }
+    await this.#relay.publish(input.descriptor);
+    await this.#relay.publish(input.root);
+    await this.#ingestRoot(input.root, input.now);
+    if (!this.#coordinations.has(input.root.id)) {
+      throw new EscrowError(
+        'content_invalid',
+        'coordination root could not be bound',
+        { swapId: input.root.id }
+      );
+    }
+    return this.contractStatus(input.root.id, input.caller, input.now);
+  }
+
+  async contractStatus(
+    coordinationId: string,
+    caller: string,
+    now: number
+  ): Promise<ContractCoordinationStatus> {
+    const coordination = this.#requireCoordination(coordinationId);
+    this.#requireCaller(coordination, caller, [
+      ...coordination.root.roleOf.keys(),
+    ]);
+    return this.#contractStatus(coordination, now);
+  }
+
+  async submitContractAction(input: {
+    coordinationId: string;
+    caller: string;
+    event: NostrEvent;
+    now: number;
+  }): Promise<ContractCoordinationStatus> {
+    return this.#exclusive(input.coordinationId, async () => {
+      const coordination = this.#requireCoordination(input.coordinationId);
+      this.#requireCaller(coordination, input.caller, [
+        ...coordination.root.roleOf.keys(),
+      ]);
+      if (coordination.actions.has(input.event.id)) {
+        return this.#contractStatus(coordination, input.now);
+      }
+      if (input.event.kind !== KIND_COORDINATION_ACTION) {
+        throw new EscrowError('content_invalid', 'action event is invalid', {
+          swapId: input.coordinationId,
+        });
+      }
+      let actionName: string | undefined;
+      try {
+        const parsed = JSON.parse(input.event.content) as { action?: unknown };
+        actionName =
+          typeof parsed.action === 'string' ? parsed.action : undefined;
+      } catch {
+        actionName = undefined;
+      }
+      if (
+        actionName === 'core/secure' ||
+        actionName === 'core/settle' ||
+        actionName === 'core/refund'
+      ) {
+        throw new EscrowError(
+          'request_forbidden',
+          'escrow-only actions are published by the bound escrow',
+          { swapId: input.coordinationId }
+        );
+      }
+      const state = this.#derive(coordination, input.now);
+      const appended = appendAction({
+        root: coordination.root,
+        state: chainState(state),
+        event: input.event,
+        profile: swapV1,
+      });
+      if (!appended.ok) {
+        throw new EscrowError(
+          appended.reason === 'unauthorized_signer'
+            ? 'request_forbidden'
+            : 'custody_conflict',
+          'action was rejected',
+          { swapId: input.coordinationId }
+        );
+      }
+      await this.#relay.publish(input.event);
+      await this.#rememberAction(coordination, input.event, input.now);
+      await this.#evaluate(input.coordinationId, input.now);
+      return this.#contractStatus(coordination, input.now);
+    });
+  }
+
+  async putRefundTarget(input: {
+    coordinationId: string;
+    caller: string;
+    refundTarget: RefundTarget;
+    now: number;
+  }): Promise<void> {
+    await this.#exclusive(input.coordinationId, async () => {
+      const coordination = this.#requireCoordination(input.coordinationId);
+      const roles = this.#roles(coordination);
+      this.#requireCaller(coordination, input.caller, [roles.bitcoinProvider]);
+      this.#requireAccepted(coordination, input.now);
+      if (coordination.quote.format !== 'contract') {
+        throw new EscrowError(
+          'custody_conflict',
+          'refund target is only used by the contract API',
+          { swapId: input.coordinationId }
+        );
+      }
+      const locktime = await this.#store.getOrCreateFundingLocktime(
+        input.coordinationId
+      );
+      if (locktime !== undefined) {
+        const existing = await this.#store.getRefundTarget(
+          input.coordinationId
+        );
+        if (
+          existing !== undefined &&
+          JSON.stringify(existing) === JSON.stringify(input.refundTarget)
+        ) {
+          return;
+        }
+        throw new EscrowError(
+          'custody_conflict',
+          'refund target must be set before funding instructions',
+          { swapId: input.coordinationId }
+        );
+      }
+      await this.#store.putRefundTarget(
+        input.coordinationId,
+        input.refundTarget
+      );
+    });
+  }
+
+  async contractFundingInstructions(
+    coordinationId: string,
+    caller: string,
+    now: number
+  ) {
+    const coordination = this.#requireCoordination(coordinationId);
+    this.#requireCaller(coordination, caller, [
+      this.#roles(coordination).bitcoinProvider,
+    ]);
+    const state = this.#requireAccepted(coordination, now);
+    this.#requireLive(state, coordinationId);
+    if (coordination.quote.format !== 'contract') {
+      throw new EscrowError(
+        'custody_conflict',
+        'contract funding instructions require a contract quote',
+        { swapId: coordinationId }
+      );
+    }
+    const refund = await this.#store.getRefundTarget(coordinationId);
+    const refundPubkey = refund?.target.pubkey;
+    if (refundPubkey === undefined || !isCashuPubkey(refundPubkey)) {
+      throw new EscrowError(
+        'custody_conflict',
+        'refund target must be set before funding instructions',
+        { swapId: coordinationId }
+      );
+    }
+    const locktime = await this.#store.getOrCreateFundingLocktime(
+      coordinationId,
+      Math.max(
+        coordination.root.terms.deadlines.fiat_confirm_by +
+          this.#policy.disputeWindowSeconds +
+          this.#policy.releaseSafetyMarginSeconds,
+        now + this.#policy.minLocktimeSeconds
+      )
+    );
+    if (locktime === undefined) {
+      throw new EscrowError(
+        'storage_unavailable',
+        'funding instructions could not be persisted',
+        { swapId: coordinationId }
+      );
+    }
+    return {
+      coordination_id: coordinationId,
+      capability: FUNDING_CASHU_P2PK,
+      expires_at: coordination.root.content.expires_at,
+      amount: { value: String(coordination.quote.grossSats), unit: 'sat' },
+      instruction: {
+        mint_url: this.#policy.mintUrl,
+        operator_pubkey: this.#signer.pubkey,
+        refund_pubkey: refundPubkey.toLowerCase(),
+        locktime,
+      },
+    };
+  }
+
+  async submitContractFunding(input: {
+    coordinationId: string;
+    caller: string;
+    token: string;
+    now: number;
+  }): Promise<ContractCoordinationStatus> {
+    return this.#exclusive(input.coordinationId, async () => {
+      const coordination = this.#requireCoordination(input.coordinationId);
+      const roles = this.#roles(coordination);
+      this.#requireCaller(coordination, input.caller, [roles.bitcoinProvider]);
+      const state = this.#requireAccepted(coordination, input.now);
+      this.#requireLive(state, input.coordinationId);
+      const refund = await this.#store.getRefundTarget(input.coordinationId);
+      const refundPubkey = refund?.target.pubkey;
+      if (refundPubkey === undefined || !isCashuPubkey(refundPubkey)) {
+        throw new EscrowError(
+          'custody_conflict',
+          'refund target must be set before funding',
+          { swapId: input.coordinationId }
+        );
+      }
+      const instructedLocktime = await this.#store.getOrCreateFundingLocktime(
+        input.coordinationId
+      );
+      if (instructedLocktime === undefined) {
+        throw new EscrowError(
+          'custody_conflict',
+          'funding instructions have not been issued',
+          { swapId: input.coordinationId }
+        );
+      }
+      const quote = coordination.quote;
+      await this.#custody.hold({
+        token: input.token,
+        observedAt: input.now,
+        expectation: {
+          coordinationId: input.coordinationId,
+          mintUrl: this.#policy.mintUrl,
+          operatorPubkey: this.#signer.pubkey,
+          providerPubkey: xOnly(refundPubkey),
+          grossSats: quote.grossSats,
+          networkCostSats: quote.networkCostSats,
+          payoutType: quote.payoutType,
+          fiatConfirmBy: coordination.root.terms.deadlines.fiat_confirm_by,
+          disputeWindowSeconds: this.#policy.disputeWindowSeconds,
+          releaseSafetyMarginSeconds: this.#policy.releaseSafetyMarginSeconds,
+          minimumLocktime: instructedLocktime,
+        },
+      });
+      await this.#evaluate(input.coordinationId, input.now);
+      return this.#contractStatus(coordination, input.now);
+    });
+  }
+
+  async putContractPayout(input: {
+    coordinationId: string;
+    caller: string;
+    capability: string;
+    target: Record<string, unknown>;
+    now: number;
+  }): Promise<void> {
+    const payout = contractPayoutTarget(input.capability, input.target);
+    await this.putPayout({
+      coordinationId: input.coordinationId,
+      caller: input.caller,
+      payout,
+      now: input.now,
+    });
+  }
+
+  async getRecovery(input: {
+    coordinationId: string;
+    caller: string;
+    now: number;
+  }): Promise<{
+    coordination_id: string;
+    kind: 'authorized_refund' | 'expiry_recovery';
+    status: 'pending' | 'available' | 'delivered';
+    capability?: string;
+    material?: { token: string };
+  }> {
+    return this.#exclusive(input.coordinationId, async () => {
+      const coordination = this.#requireCoordination(input.coordinationId);
+      const provider = this.#roles(coordination).bitcoinProvider;
+      this.#requireCaller(coordination, input.caller, [provider]);
+      await this.#evaluate(input.coordinationId, input.now);
+      const state = this.#derive(coordination, input.now);
+      if (state.disputed || state.forked !== null) {
+        throw new EscrowError(
+          'custody_conflict',
+          'recovery material is withheld while frozen',
+          { swapId: input.coordinationId }
+        );
+      }
+      let record = await this.#custodyStore.get(input.coordinationId);
+      if (record?.status === 'refunded' && record.payoutToken !== undefined) {
+        return {
+          coordination_id: input.coordinationId,
+          kind: 'authorized_refund',
+          status: 'available',
+          capability: FUNDING_CASHU_P2PK,
+          material: { token: record.payoutToken },
+        };
+      }
+      if (state.facts.refundAuthorized) {
+        return {
+          coordination_id: input.coordinationId,
+          kind: 'authorized_refund',
+          status: 'pending',
+        };
+      }
+      if (
+        record?.status === 'held' &&
+        input.now >= record.locktime &&
+        record.overlay === 'expired_recovery_available'
+      ) {
+        record = await this.#custody.observeExpiry({
+          coordinationId: input.coordinationId,
+          now: input.now,
+        });
+        if (
+          record.overlay === 'expired_recovery_available' &&
+          expiryRecoveryDeliveryAllowed(state)
+        ) {
+          return {
+            coordination_id: input.coordinationId,
+            kind: 'expiry_recovery',
+            status: 'available',
+            capability: FUNDING_CASHU_P2PK,
+            material: { token: record.token },
+          };
+        }
+      }
+      throw new EscrowError(
+        'custody_conflict',
+        'recovery material is not available',
+        { swapId: input.coordinationId }
+      );
+    });
+  }
+
+  async #loadBoundQuote(
+    digest: string,
+    root: ValidatedRoot<SwapTerms>,
+    at: number
+  ): Promise<BoundCoordinationQuote | undefined> {
+    const legacy = await this.#store.getQuote(digest, root.proposer);
+    if (
+      legacy !== undefined &&
+      quoteCommitment(legacy).digest === digest &&
+      verifySignedQuote(legacy, this.#signer.pubkey, at) &&
+      quoteMatchesRoot(legacy, root)
+    ) {
+      return bindLegacyQuote(legacy);
+    }
+    const contract = await this.#store.getContractQuote(digest);
+    if (
+      contract !== undefined &&
+      contractQuoteCommitment(contract.quote).digest === digest &&
+      verifyContractSignedQuote(contract.quote, this.#signer.pubkey, at) &&
+      contractQuoteMatchesRoot(contract.quote, root)
+    ) {
+      return bindContractQuote(
+        contract.quote,
+        this.#policy.quote.refundFeeMode
+      );
+    }
+    return undefined;
+  }
+
+  async #contractStatus(
+    coordination: Coordination,
+    now: number
+  ): Promise<ContractCoordinationStatus> {
+    const state = this.#derive(coordination, now);
+    const record = await this.#custodyStore.get(coordination.root.id);
+    const payout = await this.#store.getPayout(coordination.root.id);
+    return {
+      coordination_id: coordination.root.id,
+      profile: coordination.root.content.profile,
+      state: state.state,
+      funding:
+        record === undefined
+          ? 'unfunded'
+          : record.status === 'held' ||
+              record.status === 'settled' ||
+              record.status === 'refunded'
+            ? 'secured'
+            : 'pending',
+      payout_set: payout !== undefined,
+      terminal: state.terminal,
+      forked: state.forked !== null,
+      escrow_pubkey: this.#signer.pubkey,
+    };
+  }
+
   async #ingestRoot(event: NostrEvent, now: number): Promise<void> {
     if (this.#coordinations.has(event.id)) return;
     const pending = this.#rootLoads.get(event.id);
@@ -400,18 +918,12 @@ export class CoordinationOperator {
 
     const commitment = validated.value.content.commitments?.quote;
     if (commitment === undefined) return;
-    const quote = await this.#store.getQuote(
+    const quote = await this.#loadBoundQuote(
       commitment.digest,
-      validated.value.proposer
+      validated.value,
+      event.created_at
     );
-    if (
-      quote === undefined ||
-      quoteCommitment(quote).digest !== commitment.digest ||
-      !verifySignedQuote(quote, this.#signer.pubkey, event.created_at) ||
-      !quoteMatchesRoot(quote, validated.value)
-    ) {
-      return;
-    }
+    if (quote === undefined) return;
     const bindingMode = await this.#store.getQuoteBindingMode(
       commitment.digest,
       event.id
@@ -429,7 +941,7 @@ export class CoordinationOperator {
     const effectiveRootAt = Math.max(event.created_at, rootObservedAt);
     if (
       effectiveRootAt >= validated.value.descriptorExpiresAt ||
-      !verifySignedQuote(quote, this.#signer.pubkey, effectiveRootAt)
+      effectiveRootAt >= quote.expiresAt
     ) {
       return;
     }
@@ -836,7 +1348,7 @@ export class CoordinationOperator {
     if (
       !state.facts.accepted ||
       accepted === undefined ||
-      accepted.at >= coordination.quote.quote.expires_at
+      accepted.at >= coordination.quote.expiresAt
     ) {
       throw new EscrowError(
         'custody_conflict',
@@ -928,6 +1440,60 @@ function quoteMatchesRoot(
   );
 }
 
+function contractQuoteMatchesRoot(
+  signed: ContractSignedQuote,
+  root: ValidatedRoot<SwapTerms>
+): boolean {
+  const quote = signed.quote;
+  const committedTerms = root.content.commitments?.private_terms?.digest;
+  return (
+    quote.profile === root.content.profile &&
+    quote.direction === root.terms.direction &&
+    Number(quote.gross.value) === Number(root.terms.bitcoin.amount) &&
+    quote.terms_digest === committedTerms &&
+    quote.network === root.terms.bitcoin.network
+  );
+}
+
+function bindLegacyQuote(signed: SignedQuote): BoundCoordinationQuote {
+  const quote = signed.quote;
+  return {
+    format: 'legacy',
+    expiresAt: quote.expires_at,
+    grossSats: quote.gross_sats,
+    operatorFeeSats: quote.operator_fee_sats,
+    networkCostSats: quote.network_cost_sats,
+    payoutSats:
+      quote.payout_type === 'cashu_p2pk'
+        ? quote.payout_sats
+        : quote.payout_min_sats,
+    payoutType: quote.payout_type,
+    refundFeeMode: quote.refund_fee_mode,
+    fundingCapability: null,
+    payoutCapability: null,
+  };
+}
+
+function bindContractQuote(
+  signed: ContractSignedQuote,
+  refundFeeMode: 'network_only' | 'full'
+): BoundCoordinationQuote {
+  const quote = signed.quote;
+  return {
+    format: 'contract',
+    expiresAt: quote.expires_at,
+    grossSats: Number(quote.gross.value),
+    operatorFeeSats: Number(quote.operator_fee.value),
+    networkCostSats: Number(quote.network_fee.value),
+    payoutSats: Number(quote.payout.value),
+    payoutType:
+      quote.payout_capability === PAYOUT_BOLT11 ? 'bolt11' : 'cashu_p2pk',
+    refundFeeMode,
+    fundingCapability: quote.funding_capability,
+    payoutCapability: quote.payout_capability,
+  };
+}
+
 function expiryRecoveryDeliveryAllowed(
   state: DerivedState<SwapFacts>
 ): boolean {
@@ -936,27 +1502,21 @@ function expiryRecoveryDeliveryAllowed(
   return state.facts.refunded && state.facts.refundAuthorized;
 }
 
-function boundAmounts(signed: SignedQuote): BoundAmounts {
-  const quote = signed.quote;
+function boundAmounts(quote: BoundCoordinationQuote): BoundAmounts {
   return {
-    grossSats: quote.gross_sats,
-    operatorFeeSats: quote.operator_fee_sats,
-    networkCostSats: quote.network_cost_sats,
-    payoutSats:
-      quote.payout_type === 'cashu_p2pk'
-        ? quote.payout_sats
-        : quote.payout_min_sats,
+    grossSats: quote.grossSats,
+    operatorFeeSats: quote.operatorFeeSats,
+    networkCostSats: quote.networkCostSats,
+    payoutSats: quote.payoutSats,
   };
 }
 
 function refundAmounts(
   record: CustodyRecord,
-  signed: SignedQuote
+  quote: BoundCoordinationQuote
 ): BoundAmounts {
   const operatorFee =
-    signed.quote.refund_fee_mode === 'full'
-      ? signed.quote.operator_fee_sats
-      : 0;
+    quote.refundFeeMode === 'full' ? quote.operatorFeeSats : 0;
   return {
     grossSats: record.grossSats,
     operatorFeeSats: operatorFee,
@@ -969,6 +1529,30 @@ function settlementPayout(target: PayoutTarget): SettlementPayout {
   return target.type === 'cashu_p2pk'
     ? { type: target.type, recipientPubkey: target.pubkey }
     : { type: target.type, invoice: target.invoice };
+}
+
+function contractPayoutTarget(
+  capability: string,
+  target: Record<string, unknown>
+): PayoutTarget {
+  if (capability === PAYOUT_CASHU_P2PK) {
+    const pubkey = target.pubkey;
+    if (typeof pubkey !== 'string' || !isCashuPubkey(pubkey)) {
+      throw new EscrowError('content_invalid', 'payout target is invalid');
+    }
+    return { type: 'cashu_p2pk', pubkey: xOnly(pubkey) };
+  }
+  if (capability === PAYOUT_BOLT11) {
+    const invoice = target.invoice;
+    if (typeof invoice !== 'string' || invoice.length === 0) {
+      throw new EscrowError('content_invalid', 'payout target is invalid');
+    }
+    return { type: 'bolt11', invoice };
+  }
+  throw new EscrowError(
+    'content_invalid',
+    'payout capability is not advertised'
+  );
 }
 
 function chainState(state: DerivedState<SwapFacts>) {

@@ -6,6 +6,12 @@ import type { NostrEvent } from 'nostr-tools/pure';
 import { z } from 'zod';
 
 import {
+  SignedQuote as ContractSignedQuote,
+  quoteCommitment as contractQuoteCommitment,
+  signedQuoteBytes,
+  type SignedQuote as ContractSignedQuoteValue,
+} from '../cashu/contract-quotes.ts';
+import {
   SignedQuote,
   quoteCommitment,
   type SignedQuote as SignedQuoteValue,
@@ -47,6 +53,18 @@ const QuoteEntry = z
   })
   .strict();
 
+const ContractQuoteEntry = z
+  .object({
+    revision: z.number().int().positive(),
+    type: z.literal('contract_quote'),
+    key: z.string().regex(/^sha256:[0-9a-f]{64}$/),
+    quote: ContractSignedQuote,
+    envelope: z.string().min(1),
+    caller: HexPubkey.optional(),
+    storedAt: z.number().int().nonnegative().optional(),
+  })
+  .strict();
+
 const QuoteBindingEntry = z
   .object({
     revision: z.number().int().positive(),
@@ -54,6 +72,28 @@ const QuoteBindingEntry = z
     key: z.string().regex(/^sha256:[0-9a-f]{64}$/),
     coordinationId: HexEventId,
     observationPolicy: z.literal('first_seen_v1').optional(),
+  })
+  .strict();
+
+export const RefundTarget = z
+  .object({
+    capability: z.string().min(1),
+    target: z
+      .object({
+        pubkey: z.string().min(1).optional(),
+        invoice: z.string().min(1).max(8_192).optional(),
+      })
+      .strict(),
+  })
+  .strict();
+export type RefundTarget = z.infer<typeof RefundTarget>;
+
+const RefundTargetEntry = z
+  .object({
+    revision: z.number().int().positive(),
+    type: z.literal('refund_target'),
+    coordinationId: HexEventId,
+    refundTarget: RefundTarget,
   })
   .strict();
 
@@ -124,8 +164,10 @@ const Nip98ReplayEntry = z
 
 const StoreEntry = z.discriminatedUnion('type', [
   QuoteEntry,
+  ContractQuoteEntry,
   QuoteBindingEntry,
   PayoutEntry,
+  RefundTargetEntry,
   FundingInstructionEntry,
   OutboxEntry,
   ForkEntry,
@@ -169,6 +211,14 @@ export interface OperatorStore {
     commitmentDigest: string,
     caller: string
   ): Promise<SignedQuoteValue | undefined>;
+  putContractQuote(
+    quote: ContractSignedQuoteValue,
+    caller: string,
+    storedAt: number
+  ): Promise<string>;
+  getContractQuote(
+    commitmentDigest: string
+  ): Promise<{ quote: ContractSignedQuoteValue; envelope: string } | undefined>;
   bindQuote(commitmentDigest: string, coordinationId: string): Promise<boolean>;
   getQuoteBindingMode(
     commitmentDigest: string,
@@ -176,6 +226,11 @@ export interface OperatorStore {
   ): Promise<QuoteBindingMode>;
   putPayout(coordinationId: string, payout: PayoutTarget): Promise<void>;
   getPayout(coordinationId: string): Promise<PayoutTarget | undefined>;
+  putRefundTarget(
+    coordinationId: string,
+    refundTarget: RefundTarget
+  ): Promise<void>;
+  getRefundTarget(coordinationId: string): Promise<RefundTarget | undefined>;
   getOrCreateFundingLocktime(
     coordinationId: string,
     proposedLocktime?: number
@@ -198,6 +253,7 @@ type StoreState = {
   revision: number;
   quotes: Map<string, StoredQuote>;
   payouts: Map<string, PayoutTarget>;
+  refundTargets: Map<string, RefundTarget>;
   fundingLocktimes: Map<string, number>;
   outbox: Map<string, OutboxItem>;
   forks: Map<string, PersistedFork>;
@@ -207,7 +263,9 @@ type StoreState = {
 };
 
 type StoredQuote = {
-  quote: SignedQuoteValue;
+  format: 'legacy' | 'contract';
+  quote: SignedQuoteValue | ContractSignedQuoteValue;
+  envelope?: string;
   caller?: string;
   storedAt?: number;
   coordinationIds: Map<string, Exclude<QuoteBindingMode, 'none'>>;
@@ -300,9 +358,89 @@ export class EncryptedOperatorStore implements OperatorStore {
     if (!parsedCaller.success) invalid('quote caller is invalid');
     return this.#exclusive(async () => {
       const stored = (await this.#read()).quotes.get(key);
-      return stored?.caller === parsedCaller.data
-        ? structuredClone(stored.quote)
+      if (stored === undefined || stored.format !== 'legacy') return undefined;
+      return stored.caller === parsedCaller.data
+        ? structuredClone(stored.quote as SignedQuoteValue)
         : undefined;
+    });
+  }
+
+  async putContractQuote(
+    quote: ContractSignedQuoteValue,
+    caller: string,
+    storedAt: number
+  ): Promise<string> {
+    const parsed = ContractSignedQuote.safeParse(quote);
+    const parsedCaller = HexPubkey.safeParse(caller);
+    if (
+      !parsed.success ||
+      !parsedCaller.success ||
+      !Number.isSafeInteger(storedAt) ||
+      storedAt < 0
+    ) {
+      invalid('signed quote metadata is invalid');
+    }
+    const envelope = Buffer.from(signedQuoteBytes(parsed.data)).toString(
+      'utf8'
+    );
+    const key = contractQuoteCommitment(parsed.data).digest;
+    await this.#exclusive(async () => {
+      let state = await this.#read();
+      const existing = state.quotes.get(key);
+      if (existing !== undefined) {
+        if (
+          existing.format !== 'contract' ||
+          existing.caller !== parsedCaller.data ||
+          existing.envelope !== envelope
+        ) {
+          conflict('quote commitment already has different bytes');
+        }
+        return;
+      }
+      state = await this.#pruneExpiredQuotes(state, storedAt);
+      const recent = [...state.quotes.values()].filter(
+        (stored) =>
+          stored.storedAt !== undefined &&
+          stored.storedAt > storedAt - QUOTE_RATE_WINDOW_SECONDS
+      );
+      if (
+        recent.length >= MAX_QUOTES_GLOBAL_PER_WINDOW ||
+        recent.filter((stored) => stored.caller === parsedCaller.data).length >=
+          MAX_QUOTES_PER_CALLER_PER_WINDOW
+      ) {
+        throw new EscrowError('rate_limited', 'quote request limit exceeded');
+      }
+      await this.#append({
+        revision: state.revision + 1,
+        type: 'contract_quote',
+        key,
+        quote: parsed.data,
+        envelope,
+        caller: parsedCaller.data,
+        storedAt,
+      });
+    });
+    return key;
+  }
+
+  async getContractQuote(
+    key: string
+  ): Promise<
+    { quote: ContractSignedQuoteValue; envelope: string } | undefined
+  > {
+    return this.#exclusive(async () => {
+      const stored = (await this.#read()).quotes.get(key);
+      if (
+        stored === undefined ||
+        stored.format !== 'contract' ||
+        stored.envelope === undefined
+      ) {
+        return undefined;
+      }
+      return {
+        quote: structuredClone(stored.quote as ContractSignedQuoteValue),
+        envelope: stored.envelope,
+      };
     });
   }
 
@@ -377,6 +515,43 @@ export class EncryptedOperatorStore implements OperatorStore {
     return this.#exclusive(async () => {
       const payout = (await this.#read()).payouts.get(coordinationId);
       return payout === undefined ? undefined : structuredClone(payout);
+    });
+  }
+
+  async putRefundTarget(
+    coordinationId: string,
+    refundTarget: RefundTarget
+  ): Promise<void> {
+    const id = HexEventId.safeParse(coordinationId);
+    const parsed = RefundTarget.safeParse(refundTarget);
+    if (!id.success || !parsed.success) invalid('refund target is invalid');
+    await this.#exclusive(async () => {
+      const state = await this.#read();
+      const existing = state.refundTargets.get(id.data);
+      if (existing !== undefined) {
+        if (JSON.stringify(existing) !== JSON.stringify(parsed.data)) {
+          conflict(
+            'coordination already has a different refund target',
+            id.data
+          );
+        }
+        return;
+      }
+      await this.#append({
+        revision: state.revision + 1,
+        type: 'refund_target',
+        coordinationId: id.data,
+        refundTarget: parsed.data,
+      });
+    });
+  }
+
+  async getRefundTarget(
+    coordinationId: string
+  ): Promise<RefundTarget | undefined> {
+    return this.#exclusive(async () => {
+      const target = (await this.#read()).refundTargets.get(coordinationId);
+      return target === undefined ? undefined : structuredClone(target);
     });
   }
 
@@ -650,13 +825,28 @@ export class EncryptedOperatorStore implements OperatorStore {
       );
     };
     for (const [key, stored] of state.quotes) {
-      add({
-        type: 'quote',
-        key,
-        quote: stored.quote,
-        ...(stored.caller === undefined ? {} : { caller: stored.caller }),
-        ...(stored.storedAt === undefined ? {} : { storedAt: stored.storedAt }),
-      });
+      if (stored.format === 'contract') {
+        add({
+          type: 'contract_quote',
+          key,
+          quote: stored.quote,
+          envelope: stored.envelope,
+          ...(stored.caller === undefined ? {} : { caller: stored.caller }),
+          ...(stored.storedAt === undefined
+            ? {}
+            : { storedAt: stored.storedAt }),
+        });
+      } else {
+        add({
+          type: 'quote',
+          key,
+          quote: stored.quote,
+          ...(stored.caller === undefined ? {} : { caller: stored.caller }),
+          ...(stored.storedAt === undefined
+            ? {}
+            : { storedAt: stored.storedAt }),
+        });
+      }
       for (const [
         coordinationId,
         observationPolicy,
@@ -673,6 +863,9 @@ export class EncryptedOperatorStore implements OperatorStore {
     }
     for (const [coordinationId, payout] of state.payouts) {
       add({ type: 'payout', coordinationId, payout });
+    }
+    for (const [coordinationId, refundTarget] of state.refundTargets) {
+      add({ type: 'refund_target', coordinationId, refundTarget });
     }
     for (const [coordinationId, locktime] of state.fundingLocktimes) {
       add({ type: 'funding_instruction', coordinationId, locktime });
@@ -779,7 +972,18 @@ function applyEntry(
   state.revision = entry.revision;
   if (entry.type === 'quote') {
     state.quotes.set(entry.key, {
+      format: 'legacy',
       quote: entry.quote,
+      ...(entry.caller === undefined ? {} : { caller: entry.caller }),
+      ...(entry.storedAt === undefined ? {} : { storedAt: entry.storedAt }),
+      coordinationIds: new Map(),
+    });
+  }
+  if (entry.type === 'contract_quote') {
+    state.quotes.set(entry.key, {
+      format: 'contract',
+      quote: entry.quote,
+      envelope: entry.envelope,
       ...(entry.caller === undefined ? {} : { caller: entry.caller }),
       ...(entry.storedAt === undefined ? {} : { storedAt: entry.storedAt }),
       coordinationIds: new Map(),
@@ -795,6 +999,9 @@ function applyEntry(
   }
   if (entry.type === 'payout') {
     state.payouts.set(entry.coordinationId, entry.payout);
+  }
+  if (entry.type === 'refund_target') {
+    state.refundTargets.set(entry.coordinationId, entry.refundTarget);
   }
   if (entry.type === 'funding_instruction') {
     state.fundingLocktimes.set(entry.coordinationId, entry.locktime);
@@ -858,6 +1065,7 @@ function emptyState(): StoreState {
     revision: 0,
     quotes: new Map(),
     payouts: new Map(),
+    refundTargets: new Map(),
     fundingLocktimes: new Map(),
     outbox: new Map(),
     forks: new Map(),
@@ -877,6 +1085,7 @@ function cloneState(state: StoreState): StoreState {
       ])
     ),
     payouts: new Map(state.payouts),
+    refundTargets: new Map(state.refundTargets),
     fundingLocktimes: new Map(state.fundingLocktimes),
     outbox: new Map(state.outbox),
     forks: new Map(state.forks),

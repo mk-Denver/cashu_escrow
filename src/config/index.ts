@@ -4,8 +4,8 @@ import { resolve } from 'node:path';
 import { EscrowError } from '../lib/errors.ts';
 import {
   HttpUrl,
-  HttpsUrl,
   MAX_SATS,
+  SchemaArtifactUrl,
   isLoopbackHost,
   parseUrl,
 } from '../lib/primitives.ts';
@@ -61,7 +61,7 @@ const Environment = z.object({
   SERVICE_BASE_URL: ServiceBaseUrl,
   SERVICE_LISTEN_HOST: z.string().min(1),
   SERVICE_LISTEN_PORT: integerString(1, 65_535),
-  SCHEMA_URL: HttpsUrl,
+  SCHEMA_URL: SchemaArtifactUrl,
 
   FEES_ENABLED: BooleanString,
   OPERATOR_FEE_BPS: integerString(0, 10_000),

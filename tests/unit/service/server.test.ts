@@ -228,6 +228,16 @@ function setup() {
     putPayout: vi.fn(),
     status: vi.fn(),
     refund: vi.fn(),
+    createContractQuote: vi.fn(),
+    getContractQuoteEnvelope: vi.fn(),
+    bindContract: vi.fn(),
+    contractStatus: vi.fn(),
+    submitContractAction: vi.fn(),
+    putRefundTarget: vi.fn(),
+    contractFundingInstructions: vi.fn(),
+    submitContractFunding: vi.fn(),
+    putContractPayout: vi.fn(),
+    getRecovery: vi.fn(),
   };
   const service = new EscrowHttpService({
     operator,

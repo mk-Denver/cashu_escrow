@@ -7,3 +7,10 @@ export type { EscrowNetwork as Network } from './lib/pontmore/descriptor.ts';
 
 /** The only coordination profile this operator supports today. */
 export { PROFILE_ID, swapV1 } from './lib/profiles/swap-v1.ts';
+
+/** Common Pontmore escrow service contract advertised by this operator. */
+export {
+  CONTRACT_ID,
+  REQUIRED_CAPABILITIES,
+  OPTIONAL_CAPABILITIES,
+} from './lib/contract/ids.ts';

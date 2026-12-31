@@ -16,3 +16,4 @@ export const OPERATOR = keyFromByte(0x11);
 export const CUSTOMER = keyFromByte(0x22);
 export const AGENT = keyFromByte(0x33);
 export const STRANGER = keyFromByte(0x44);
+export const RESOLVER = keyFromByte(0x55);

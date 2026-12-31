@@ -1,6 +1,11 @@
 import type { NostrEvent } from 'nostr-tools/pure';
 
 import {
+  quoteCommitment as contractQuoteCommitment,
+  signedQuoteBytes,
+  type SignedQuote as ContractSignedQuote,
+} from '../../../src/lib/cashu/contract-quotes.ts';
+import {
   quoteCommitment,
   type SignedQuote,
 } from '../../../src/lib/cashu/quotes.ts';
@@ -9,16 +14,22 @@ import type {
   PayoutTarget,
   PersistedFork,
   QuoteBindingMode,
+  RefundTarget,
 } from '../../../src/lib/store/operator-store.ts';
 import { OPERATOR } from './keys.ts';
 
 export class MemoryOperatorStore implements OperatorStore {
   beforeStageOutbox: ((key: string) => Promise<void> | void) | undefined;
   readonly quotes = new Map<string, SignedQuote>();
+  readonly contractQuotes = new Map<
+    string,
+    { quote: ContractSignedQuote; envelope: string }
+  >();
   readonly quoteCallers = new Map<string, string>();
   readonly quoteBindings = new Map<string, string>();
   readonly quoteBindingModes = new Map<string, QuoteBindingMode>();
   readonly payouts = new Map<string, PayoutTarget>();
+  readonly refundTargets = new Map<string, RefundTarget>();
   readonly fundingLocktimes = new Map<string, number>();
   readonly outbox = new Map<
     string,
@@ -44,8 +55,28 @@ export class MemoryOperatorStore implements OperatorStore {
     return Promise.resolve(key);
   }
 
+  putContractQuote(
+    quote: ContractSignedQuote,
+    caller = OPERATOR.pubkey,
+    _storedAt = quote.quote.expires_at - 1
+  ): Promise<string> {
+    const key = contractQuoteCommitment(quote).digest;
+    this.contractQuotes.set(key, {
+      quote,
+      envelope: Buffer.from(signedQuoteBytes(quote)).toString('utf8'),
+    });
+    this.quoteCallers.set(key, caller);
+    return Promise.resolve(key);
+  }
+
+  getContractQuote(
+    key: string
+  ): Promise<{ quote: ContractSignedQuote; envelope: string } | undefined> {
+    return Promise.resolve(this.contractQuotes.get(key));
+  }
+
   bindQuote(key: string, coordinationId: string): Promise<boolean> {
-    if (!this.quotes.has(key))
+    if (!this.quotes.has(key) && !this.contractQuotes.has(key))
       return Promise.reject(new Error('missing quote'));
     const existing = this.quoteBindings.get(key);
     if (existing !== undefined && existing !== coordinationId) {
@@ -87,6 +118,25 @@ export class MemoryOperatorStore implements OperatorStore {
 
   getPayout(coordinationId: string): Promise<PayoutTarget | undefined> {
     return Promise.resolve(this.payouts.get(coordinationId));
+  }
+
+  putRefundTarget(
+    coordinationId: string,
+    refundTarget: RefundTarget
+  ): Promise<void> {
+    const existing = this.refundTargets.get(coordinationId);
+    if (
+      existing !== undefined &&
+      JSON.stringify(existing) !== JSON.stringify(refundTarget)
+    ) {
+      return Promise.reject(new Error('refund target conflict'));
+    }
+    this.refundTargets.set(coordinationId, refundTarget);
+    return Promise.resolve();
+  }
+
+  getRefundTarget(coordinationId: string): Promise<RefundTarget | undefined> {
+    return Promise.resolve(this.refundTargets.get(coordinationId));
   }
 
   getOrCreateFundingLocktime(
