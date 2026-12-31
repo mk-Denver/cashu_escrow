@@ -20,9 +20,11 @@ describe('OpenAPI service contract', () => {
         '/coordinations/{coordination_id}/funding-instructions',
         '/coordinations/{coordination_id}/payout',
         '/coordinations/{coordination_id}/recovery',
+        '/coordinations/{coordination_id}/refund-target',
         '/interface',
         '/openapi.json',
         '/quotes',
+        '/quotes/{digest}',
       ].sort()
     );
     expect((document.servers as { url: string }[])[0]?.url).toBe(

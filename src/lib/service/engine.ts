@@ -9,8 +9,21 @@ import {
   PAYOUT_CASHU_P2PK,
 } from '../contract/ids.ts';
 import { ContractError } from '../contract/errors.ts';
-import { generateCashuKeypair } from '../cashu/keys.ts';
+import {
+  generateCashuKeypair,
+  isCashuPubkey,
+  sameCashuPubkey,
+  xOnly,
+} from '../cashu/keys.ts';
 import { lockMatchesInstruction, type CashuCustody } from '../cashu/custody.ts';
+import { boundFromContract, boundFromLegacy } from '../cashu/bound-quote.ts';
+import {
+  createSignedQuote as createLegacySignedQuote,
+  quoteCommitment as legacyQuoteCommitment,
+  verifySignedQuote as verifyLegacySignedQuote,
+  type QuotePolicy as LegacyQuotePolicy,
+  type SignedQuote as LegacySignedQuote,
+} from '../cashu/legacy-quotes.ts';
 import {
   createSignedQuote,
   parseQuoteRequest,
@@ -138,7 +151,13 @@ export function createEngine(deps: EngineDeps) {
         });
         const envelope = Buffer.from(signedQuoteBytes(signed)).toString('utf8');
         const digest = quoteCommitment(signed).digest;
-        store.putQuote({ digest, signed, envelope });
+        store.putQuote({
+          digest,
+          format: 'contract',
+          signed,
+          envelope,
+          bound: boundFromContract(signed),
+        });
         return signed;
       } catch (error) {
         if (error instanceof ContractError) throw error;
@@ -148,6 +167,77 @@ export function createEngine(deps: EngineDeps) {
 
     quoteEnvelope(signed: SignedQuote): string {
       return Buffer.from(signedQuoteBytes(signed)).toString('utf8');
+    },
+
+    getQuoteEnvelope(digest: string): string {
+      if (!/^[0-9a-f]{64}$/.test(digest)) {
+        throw new ContractError('not_found', 'quote is unknown');
+      }
+      const stored = store.getQuote(`sha256:${digest}`);
+      if (stored === undefined || stored.format !== 'contract') {
+        throw new ContractError('not_found', 'quote is unknown');
+      }
+      if (now() >= stored.bound.expiresAt) {
+        throw new ContractError('quote_expired', 'quote is expired');
+      }
+      return stored.envelope;
+    },
+
+    createLegacyQuote(body: unknown): LegacySignedQuote {
+      const parsed = z
+        .object({
+          profile: z.literal(PROFILE_ID),
+          terms_digest: z.string(),
+          direction: z.enum(['fiat_to_btc', 'btc_to_fiat']),
+          gross_sats: z.number().int().positive(),
+          payout_type: z.enum(['cashu_p2pk', 'bolt11']),
+        })
+        .strict()
+        .safeParse(body);
+      if (!parsed.success) {
+        throw new ContractError('invalid_request', 'quote request is invalid');
+      }
+      const policy: LegacyQuotePolicy = {
+        feesEnabled: config.quotePolicy.feesEnabled,
+        operatorFeeBps: config.quotePolicy.operatorFeeBps,
+        operatorMinFeeSats: config.quotePolicy.operatorMinFeeSats,
+        minCoordinationSats: config.quotePolicy.minCoordinationSats,
+        refundFeeMode: config.quotePolicy.refundFeeMode,
+        ttlSeconds: config.quotePolicy.ttlSeconds,
+      };
+      try {
+        const signed = createLegacySignedQuote({
+          request: {
+            termsDigest: parsed.data.terms_digest,
+            direction: parsed.data.direction,
+            grossSats: parsed.data.gross_sats,
+            payoutType: parsed.data.payout_type,
+          },
+          policy,
+          signer: config.operatorSigner,
+          createdAt: now(),
+          networkCostSats:
+            parsed.data.payout_type === 'bolt11'
+              ? config.quotePolicy.networkFeeSats
+              : 0,
+        });
+        const digest = legacyQuoteCommitment(signed).digest;
+        store.putQuote({
+          digest,
+          format: 'legacy',
+          signed,
+          envelope: JSON.stringify({
+            quote: signed.quote,
+            pubkey: signed.pubkey,
+            signature: signed.signature,
+          }),
+          bound: boundFromLegacy(signed),
+        });
+        return signed;
+      } catch (error) {
+        if (error instanceof ContractError) throw error;
+        throw new ContractError('invalid_request', 'quote request is invalid');
+      }
     },
 
     async bind(caller: string, body: unknown): Promise<CoordinationStatus> {
@@ -194,8 +284,8 @@ export function createEngine(deps: EngineDeps) {
         );
       }
 
-      requireThisDescriptor(descriptor, root, validated.value);
-      const quote = requireBoundQuote(validated.value, root);
+      requireThisDescriptor(descriptor, root, validated.value, false);
+      const quote = requireBoundQuote(validated.value, root, true);
 
       const operatorKeys = generateCashuKeypair();
       const refundKeys = generateCashuKeypair();
@@ -203,7 +293,7 @@ export function createEngine(deps: EngineDeps) {
         coordinationId: root.id,
         root,
         descriptor,
-        quote,
+        quote: quote.bound,
         actions: [],
         funding: 'unfunded',
         fundingToken: null,
@@ -216,6 +306,7 @@ export function createEngine(deps: EngineDeps) {
         locktime: 0,
         instructionExpiresAt: 0,
         payout: null,
+        refundTarget: null,
         payoutToken: null,
         refundToken: null,
         recoveryDelivered: false,
@@ -303,7 +394,11 @@ export function createEngine(deps: EngineDeps) {
       return statusOf(record);
     },
 
-    getFundingInstructions(caller: string, coordinationId: string) {
+    getFundingInstructions(
+      caller: string,
+      coordinationId: string,
+      options: { requireRefundTarget?: boolean } = {}
+    ) {
       const record = requireCoordination(coordinationId);
       const root = requireValidated(record);
       const roles = rolesOf(root);
@@ -329,12 +424,22 @@ export function createEngine(deps: EngineDeps) {
           coordinationId
         );
       }
+      if (
+        options.requireRefundTarget !== false &&
+        record.refundTarget === null
+      ) {
+        throw new ContractError(
+          'conflict',
+          'refund target must be set before funding instructions',
+          coordinationId
+        );
+      }
       ensureInstructions(record, root);
       return {
         coordination_id: record.coordinationId,
         capability: FUNDING_CASHU_P2PK,
         expires_at: record.instructionExpiresAt,
-        amount: record.quote.quote.gross,
+        amount: { value: String(record.quote.grossSats), unit: 'sat' as const },
         instruction: {
           mint_url: config.mintUrl,
           operator_pubkey: record.operatorPubkey,
@@ -421,7 +526,7 @@ export function createEngine(deps: EngineDeps) {
       if (
         !lockMatchesInstruction(inspected, {
           mintUrl: config.mintUrl,
-          amount: Number(record.quote.quote.gross.value),
+          amount: record.quote.grossSats,
           operatorPubkey: record.operatorPubkey,
           refundPubkey: record.refundPubkey,
           locktime: record.locktime,
@@ -442,7 +547,7 @@ export function createEngine(deps: EngineDeps) {
           token,
           operatorPrivkey: record.operatorPrivkey,
         });
-        if (received.amount < Number(record.quote.quote.gross.value)) {
+        if (received.amount < record.quote.grossSats) {
           throw new ContractError(
             'funding_invalid',
             'received amount is below the quoted gross',
@@ -506,41 +611,17 @@ export function createEngine(deps: EngineDeps) {
           coordinationId
         );
       }
-      if (capability !== record.quote.quote.payout_capability) {
+      if (capability !== record.quote.payoutCapability) {
         throw new ContractError(
           'conflict',
           'payout capability does not match the accepted quote',
           coordinationId
         );
       }
-      if (capability === PAYOUT_CASHU_P2PK) {
-        const pubkey = parsed.data.target.pubkey;
-        if (
-          typeof pubkey !== 'string' ||
-          !HexPubkey.safeParse(pubkey).success
-        ) {
-          throw new ContractError(
-            'invalid_request',
-            'payout target is invalid',
-            coordinationId
-          );
-        }
-      } else {
-        const invoice = parsed.data.target.invoice;
-        if (typeof invoice !== 'string' || invoice.length === 0) {
-          throw new ContractError(
-            'invalid_request',
-            'payout target is invalid',
-            coordinationId
-          );
-        }
-      }
+      validateTarget(capability, parsed.data.target, coordinationId);
 
       if (record.payout !== null) {
-        if (
-          record.payout.capability === capability &&
-          stableJson(record.payout.target) === stableJson(parsed.data.target)
-        ) {
+        if (sameTarget(record.payout, capability, parsed.data.target)) {
           await tryProgress(record);
           return;
         }
@@ -554,6 +635,69 @@ export function createEngine(deps: EngineDeps) {
       record.payout = { capability, target: parsed.data.target };
       store.putCoordination(record);
       await tryProgress(record);
+    },
+
+    putRefundTarget(
+      caller: string,
+      coordinationId: string,
+      body: unknown
+    ): void {
+      const record = requireCoordination(coordinationId);
+      const root = requireValidated(record);
+      const roles = rolesOf(root);
+      if (caller !== roles.bitcoinProvider) {
+        throw new ContractError(
+          'forbidden',
+          'caller is not the refund participant',
+          coordinationId
+        );
+      }
+      const parsed = z
+        .object({
+          capability: z.string(),
+          target: z.record(z.string(), z.unknown()),
+        })
+        .strict()
+        .safeParse(body);
+      if (!parsed.success) {
+        throw new ContractError(
+          'invalid_request',
+          'refund target is invalid',
+          coordinationId
+        );
+      }
+      const capability = parsed.data.capability;
+      if (capability !== PAYOUT_CASHU_P2PK && capability !== PAYOUT_BOLT11) {
+        throw new ContractError(
+          'unsupported_capability',
+          'refund capability is not advertised',
+          coordinationId
+        );
+      }
+      validateTarget(capability, parsed.data.target, coordinationId);
+      if (record.refundTarget !== null) {
+        if (sameTarget(record.refundTarget, capability, parsed.data.target)) {
+          return;
+        }
+        throw new ContractError(
+          'conflict',
+          'refund target is already set',
+          coordinationId
+        );
+      }
+      if (record.locktime > 0) {
+        throw new ContractError(
+          'conflict',
+          'refund target must be set before funding instructions',
+          coordinationId
+        );
+      }
+      record.refundTarget = { capability, target: parsed.data.target };
+      if (capability === PAYOUT_CASHU_P2PK) {
+        record.refundPubkey = xOnly(String(parsed.data.target.pubkey));
+        record.refundPrivkey = '';
+      }
+      store.putCoordination(record);
     },
 
     async getRecovery(caller: string, coordinationId: string) {
@@ -644,6 +788,121 @@ export function createEngine(deps: EngineDeps) {
       );
     },
 
+    async ensureBound(
+      caller: string,
+      coordinationId: string
+    ): Promise<CoordinationRecord> {
+      const existing = store.getCoordination(coordinationId);
+      if (existing !== undefined) {
+        requireBoundCaller(existing, caller);
+        return existing;
+      }
+      if (deps.relay === null) {
+        throw new ContractError(
+          'not_found',
+          'coordination is unknown',
+          coordinationId
+        );
+      }
+      const roots = await deps.relay.query([
+        { ids: [coordinationId], kinds: [KIND_COORDINATION_ROOT] },
+      ]);
+      const root = roots[0];
+      if (root === undefined) {
+        throw new ContractError(
+          'not_found',
+          'coordination is unknown',
+          coordinationId
+        );
+      }
+      const descriptorId = root.tags.find(
+        (tag) => tag[0] === 'e' && tag[3] === 'escrow-version'
+      )?.[1];
+      if (descriptorId === undefined) {
+        throw new ContractError(
+          'invalid_request',
+          'coordination root failed validation',
+          coordinationId
+        );
+      }
+      const descriptors = await deps.relay.query([
+        { ids: [descriptorId], kinds: [30361] },
+      ]);
+      const descriptor = descriptors[0];
+      if (descriptor === undefined) {
+        throw new ContractError(
+          'descriptor_unselectable',
+          'pinned descriptor is not selectable for this bind',
+          coordinationId
+        );
+      }
+      const validated = validateRoot({
+        root,
+        descriptor,
+        profile: swapV1,
+      });
+      if (!validated.ok) {
+        throw new ContractError(
+          'invalid_request',
+          'coordination root failed validation',
+          coordinationId
+        );
+      }
+      if (!validated.value.roleOf.has(caller)) {
+        throw new ContractError(
+          'forbidden',
+          'caller is not bound by the coordination root',
+          coordinationId
+        );
+      }
+      requireThisDescriptor(descriptor, root, validated.value, false);
+      const quote = requireBoundQuote(validated.value, root, true);
+      const operatorKeys = generateCashuKeypair();
+      const refundKeys = generateCashuKeypair();
+      const record: CoordinationRecord = {
+        coordinationId: root.id,
+        root,
+        descriptor,
+        quote: quote.bound,
+        actions: [],
+        funding: 'unfunded',
+        fundingToken: null,
+        fundingTokenHash: null,
+        proofs: [],
+        operatorPrivkey: operatorKeys.privkey,
+        operatorPubkey: operatorKeys.pubkey,
+        refundPrivkey: refundKeys.privkey,
+        refundPubkey: refundKeys.pubkey,
+        locktime: 0,
+        instructionExpiresAt: 0,
+        payout: null,
+        refundTarget: null,
+        payoutToken: null,
+        refundToken: null,
+        recoveryDelivered: false,
+      };
+      store.putCoordination(record);
+      return record;
+    },
+
+    legacyStatus(record: CoordinationRecord) {
+      const derived = derive(record);
+      let overlay: string | null = null;
+      if (
+        record.locktime > 0 &&
+        now() >= record.locktime &&
+        !derived.facts.settled &&
+        !derived.facts.refunded
+      ) {
+        overlay = 'expired_recovery_available';
+      }
+      return {
+        coordination_id: record.coordinationId,
+        public_state: derived.state,
+        custody_overlay: overlay,
+      };
+    },
+
     async observeAction(event: NostrEvent): Promise<void> {
       if (event.kind !== KIND_COORDINATION_ACTION) return;
       const rootTag = event.tags.find(
@@ -724,7 +983,8 @@ export function createEngine(deps: EngineDeps) {
   function requireThisDescriptor(
     descriptor: NostrEvent,
     root: NostrEvent,
-    validated: ValidatedRoot<SwapTerms>
+    validated: ValidatedRoot<SwapTerms>,
+    requireContract: boolean
   ): void {
     const parsed = parseDescriptorEvent(descriptor);
     if (
@@ -732,7 +992,7 @@ export function createEngine(deps: EngineDeps) {
       descriptor.pubkey !== config.operatorSigner.pubkey ||
       parsed.dTag !== config.descriptorDTag ||
       parsed.content.service === undefined ||
-      !('contract' in parsed.content.service)
+      (requireContract && !('contract' in parsed.content.service))
     ) {
       throw new ContractError(
         'descriptor_unselectable',
@@ -767,8 +1027,9 @@ export function createEngine(deps: EngineDeps) {
 
   function requireBoundQuote(
     validated: ValidatedRoot<SwapTerms>,
-    root: NostrEvent
-  ): SignedQuote {
+    root: NostrEvent,
+    allowLegacy: boolean
+  ) {
     const commitment = validated.content.commitments?.quote;
     if (commitment === undefined) {
       throw new ContractError(
@@ -785,21 +1046,28 @@ export function createEngine(deps: EngineDeps) {
         root.id
       );
     }
-    if (
-      !verifySignedQuote(stored.signed, config.operatorSigner.pubkey, now())
-    ) {
+    const verified =
+      stored.format === 'legacy'
+        ? allowLegacy &&
+          verifyLegacySignedQuote(
+            stored.signed,
+            config.operatorSigner.pubkey,
+            now()
+          )
+        : verifySignedQuote(stored.signed, config.operatorSigner.pubkey, now());
+    if (!verified) {
       throw new ContractError(
         'quote_expired',
         'accepted quote is unknown or expired',
         root.id
       );
     }
-    const quote = stored.signed.quote;
+    const bound = stored.bound;
     if (
-      quote.profile !== validated.content.profile ||
-      quote.direction !== validated.terms.direction ||
-      quote.network !== validated.terms.bitcoin.network ||
-      quote.amount.value !== validated.terms.bitcoin.amount
+      bound.direction !== validated.terms.direction ||
+      String(bound.grossSats) !== validated.terms.bitcoin.amount ||
+      (bound.format === 'contract' &&
+        bound.network !== validated.terms.bitcoin.network)
     ) {
       throw new ContractError(
         'quote_expired',
@@ -807,7 +1075,7 @@ export function createEngine(deps: EngineDeps) {
         root.id
       );
     }
-    return stored.signed;
+    return stored;
   }
 
   function derive(record: CoordinationRecord) {
@@ -913,7 +1181,7 @@ export function createEngine(deps: EngineDeps) {
 
   async function executeSettlement(record: CoordinationRecord): Promise<void> {
     if (record.payout === null) return;
-    const amount = Number(record.quote.quote.payout.value);
+    const amount = record.quote.payoutSats;
     try {
       if (record.payout.capability === PAYOUT_CASHU_P2PK) {
         const pubkey = String(record.payout.target.pubkey);
@@ -945,18 +1213,20 @@ export function createEngine(deps: EngineDeps) {
   }
 
   async function executeRefund(record: CoordinationRecord): Promise<void> {
-    const root = requireValidated(record);
-    const roles = rolesOf(root);
     const amount = record.proofs.reduce(
       (sum, proof) => sum + proof.amount.toNumber(),
       0
     );
     if (amount <= 0) return;
+    const refundPubkey =
+      record.refundTarget?.capability === PAYOUT_CASHU_P2PK
+        ? xOnly(String(record.refundTarget.target.pubkey))
+        : rolesOf(requireValidated(record)).bitcoinProvider;
     try {
       const issued = await custody.issueP2pk({
         proofs: record.proofs,
         amount,
-        pubkey: roles.bitcoinProvider,
+        pubkey: refundPubkey,
         spendPrivkey: spendKey(record),
       });
       record.refundToken = issued.token;
@@ -972,9 +1242,52 @@ export function createEngine(deps: EngineDeps) {
   }
 
   function spendKey(record: CoordinationRecord): string {
-    return now() >= record.locktime
-      ? record.refundPrivkey
-      : record.operatorPrivkey;
+    if (now() >= record.locktime && record.refundPrivkey !== '') {
+      return record.refundPrivkey;
+    }
+    return record.operatorPrivkey;
+  }
+
+  function validateTarget(
+    capability: string,
+    target: Record<string, unknown>,
+    coordinationId: string
+  ): void {
+    if (capability === PAYOUT_CASHU_P2PK) {
+      const pubkey = target.pubkey;
+      if (typeof pubkey !== 'string' || !isCashuPubkey(pubkey)) {
+        throw new ContractError(
+          'invalid_request',
+          'payout target is invalid',
+          coordinationId
+        );
+      }
+      return;
+    }
+    const invoice = target.invoice;
+    if (typeof invoice !== 'string' || invoice.length === 0) {
+      throw new ContractError(
+        'invalid_request',
+        'payout target is invalid',
+        coordinationId
+      );
+    }
+  }
+
+  function sameTarget(
+    existing: { capability: string; target: Record<string, unknown> },
+    capability: string,
+    target: Record<string, unknown>
+  ): boolean {
+    if (existing.capability !== capability) return false;
+    if (capability === PAYOUT_CASHU_P2PK) {
+      return (
+        typeof existing.target.pubkey === 'string' &&
+        typeof target.pubkey === 'string' &&
+        sameCashuPubkey(existing.target.pubkey, target.pubkey)
+      );
+    }
+    return stableJson(existing.target) === stableJson(target);
   }
 
   async function publishEscrowAction(

@@ -57,6 +57,30 @@ export function buildOpenApiDocument(baseUrl: string): Record<string, unknown> {
           response: '#/components/schemas/SignedQuote',
         }),
       },
+      '/quotes/{digest}': {
+        get: {
+          operationId: 'getQuote',
+          summary: 'Retrieve a previously issued signed quote envelope',
+          security: [{ nip98: [] }],
+          parameters: [
+            {
+              name: 'digest',
+              in: 'path',
+              required: true,
+              schema: { type: 'string', pattern: '^[0-9a-f]{64}$' },
+            },
+          ],
+          responses: {
+            '200': jsonResponse(
+              'Exact signed quote envelope',
+              '#/components/schemas/SignedQuote'
+            ),
+            '401': { $ref: '#/components/responses/Unauthorized' },
+            '404': { $ref: '#/components/responses/NotFound' },
+            '409': { $ref: '#/components/responses/Conflict' },
+          },
+        },
+      },
       '/coordinations': {
         post: secured('bindCoordination', 'Bind a signed PIP-02 root', {
           request: '#/components/schemas/BindRequest',
@@ -132,6 +156,30 @@ export function buildOpenApiDocument(baseUrl: string): Record<string, unknown> {
           },
           responses: {
             '204': { description: 'Payout target accepted' },
+            '401': { $ref: '#/components/responses/Unauthorized' },
+            '403': { $ref: '#/components/responses/Forbidden' },
+            '404': { $ref: '#/components/responses/NotFound' },
+            '409': { $ref: '#/components/responses/Conflict' },
+            '422': { $ref: '#/components/responses/InvalidRequest' },
+          },
+        },
+      },
+      '/coordinations/{coordination_id}/refund-target': {
+        put: {
+          operationId: 'putRefundTarget',
+          summary: 'Set the refund or recovery destination',
+          security: [{ nip98: [] }],
+          parameters: [{ $ref: '#/components/parameters/CoordinationId' }],
+          requestBody: {
+            required: true,
+            content: {
+              'application/json': {
+                schema: { $ref: '#/components/schemas/PayoutTarget' },
+              },
+            },
+          },
+          responses: {
+            '204': { description: 'Refund target accepted' },
             '401': { $ref: '#/components/responses/Unauthorized' },
             '403': { $ref: '#/components/responses/Forbidden' },
             '404': { $ref: '#/components/responses/NotFound' },

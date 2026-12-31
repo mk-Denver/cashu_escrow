@@ -14,6 +14,7 @@ import { verifyNip98 } from '../contract/nip98.ts';
 import { buildOpenApiDocument } from '../contract/openapi.ts';
 import { ESCROW_NETWORKS } from '../pontmore/descriptor.ts';
 import type { EscrowEngine } from './engine.ts';
+import { handleLegacyRequest } from './legacy-http.ts';
 
 export type HttpApp = {
   handle(input: {
@@ -31,22 +32,37 @@ export type HttpApp = {
 export function createHttpApp(input: {
   engine: EscrowEngine;
   baseUrl: string;
+  origin?: string;
   escrowPubkey: string;
   now: () => number;
 }): HttpApp {
   const seen = new Set<string>();
   const base = new URL(input.baseUrl);
+  const origin = input.origin ?? base.origin;
   const prefix = base.pathname === '/' ? '' : base.pathname.replace(/\/+$/, '');
 
   return {
     async handle(request) {
       try {
         const parsed = new URL(request.url, `${base.origin}/`);
+        const method = request.method.toUpperCase();
+        const legacy = await handleLegacyRequest({
+          engine: input.engine,
+          origin,
+          method,
+          path: parsed.pathname,
+          search: parsed.search,
+          headers: request.headers,
+          body: request.body,
+          now: input.now(),
+          seen,
+        });
+        if (legacy !== null) return legacy;
+
         const path = stripPrefix(parsed.pathname, prefix);
         if (path === null) {
           throw new ContractError('not_found', 'resource is unknown');
         }
-        const method = request.method.toUpperCase();
         const fullUrl = `${input.baseUrl}${path}${parsed.search}`;
 
         if (method === 'GET' && path === '/interface') {
@@ -79,6 +95,10 @@ export function createHttpApp(input: {
             parseJson(request.body)
           );
           return rawJson(200, input.engine.quoteEnvelope(signed));
+        }
+        const quoteDigest = /^\/quotes\/([0-9a-f]{64})$/.exec(path);
+        if (method === 'GET' && quoteDigest?.[1] !== undefined) {
+          return rawJson(200, input.engine.getQuoteEnvelope(quoteDigest[1]));
         }
         if (method === 'POST' && path === '/coordinations') {
           return json(
@@ -126,6 +146,14 @@ export function createHttpApp(input: {
         }
         if (method === 'PUT' && coordination.rest === '/payout') {
           await input.engine.putPayout(
+            auth.pubkey,
+            coordination.id,
+            parseJson(request.body)
+          );
+          return { status: 204, headers: {}, body: '' };
+        }
+        if (method === 'PUT' && coordination.rest === '/refund-target') {
+          input.engine.putRefundTarget(
             auth.pubkey,
             coordination.id,
             parseJson(request.body)

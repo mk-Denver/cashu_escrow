@@ -7,12 +7,16 @@ import {
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { dirname } from 'node:path';
 
+import { boundFromContract, boundFromLegacy } from '../cashu/bound-quote.ts';
+import { SignedQuote as ContractSignedQuote } from '../cashu/quotes.ts';
+import { SignedQuote as LegacySignedQuote } from '../cashu/legacy-quotes.ts';
 import type { CoordinationRecord, EscrowStore, QuoteRecord } from './memory.ts';
 import { createMemoryStore } from './memory.ts';
 
 type Snapshot = {
-  quotes: QuoteRecord[];
-  coordinations: CoordinationRecord[];
+  version?: number;
+  quotes: unknown[];
+  coordinations: unknown[];
 };
 
 /**
@@ -27,7 +31,8 @@ export function createEncryptedFileStore(input: {
   const key = scryptSync(input.secret, 'cashu-escrow-custody', 32);
 
   const persist = (): void => {
-    const snapshot: Snapshot = {
+    const snapshot = {
+      version: 2,
       quotes: memory.listQuotes(),
       coordinations: memory.listCoordinations(),
     };
@@ -39,9 +44,13 @@ export function createEncryptedFileStore(input: {
   try {
     const raw = readFileSync(input.path);
     const snapshot = JSON.parse(decrypt(raw, key)) as Snapshot;
-    for (const quote of snapshot.quotes) memory.putQuote(quote);
+    for (const quote of snapshot.quotes) {
+      const migrated = migrateQuote(quote);
+      if (migrated !== null) memory.putQuote(migrated);
+    }
     for (const coordination of snapshot.coordinations) {
-      memory.putCoordination(coordination);
+      const migrated = migrateCoordination(coordination);
+      if (migrated !== null) memory.putCoordination(migrated);
     }
   } catch (error) {
     const code = (error as { code?: string }).code;
@@ -72,6 +81,60 @@ export function createEncryptedFileStore(input: {
       return memory.listCoordinations();
     },
   };
+}
+
+function migrateQuote(input: unknown): QuoteRecord | null {
+  if (typeof input !== 'object' || input === null) return null;
+  const record = input as Partial<QuoteRecord> & {
+    signed?: unknown;
+    digest?: string;
+    envelope?: string;
+  };
+  if (typeof record.digest !== 'string') return null;
+  if (record.bound !== undefined && record.format !== undefined) {
+    return record as QuoteRecord;
+  }
+  const contract = ContractSignedQuote.safeParse(record.signed);
+  if (contract.success) {
+    return {
+      digest: record.digest,
+      format: 'contract',
+      signed: contract.data,
+      envelope: record.envelope ?? JSON.stringify(contract.data),
+      bound: boundFromContract(contract.data),
+    };
+  }
+  const legacy = LegacySignedQuote.safeParse(record.signed);
+  if (legacy.success) {
+    return {
+      digest: record.digest,
+      format: 'legacy',
+      signed: legacy.data,
+      envelope: record.envelope ?? JSON.stringify(legacy.data),
+      bound: boundFromLegacy(legacy.data),
+    };
+  }
+  return null;
+}
+
+function migrateCoordination(input: unknown): CoordinationRecord | null {
+  if (typeof input !== 'object' || input === null) return null;
+  const record = input as CoordinationRecord & { quote?: unknown };
+  if (record.quote !== undefined && 'grossSats' in (record.quote as object)) {
+    return {
+      ...record,
+      refundTarget: record.refundTarget ?? null,
+    };
+  }
+  const contract = ContractSignedQuote.safeParse(record.quote);
+  if (contract.success) {
+    return { ...record, quote: boundFromContract(contract.data) };
+  }
+  const legacy = LegacySignedQuote.safeParse(record.quote);
+  if (legacy.success) {
+    return { ...record, quote: boundFromLegacy(legacy.data) };
+  }
+  return null;
 }
 
 function encrypt(plaintext: string, key: Buffer): Buffer {

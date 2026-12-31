@@ -1,7 +1,7 @@
 import type { NostrEvent } from 'nostr-tools/pure';
 import type { Proof } from '@cashu/cashu-ts';
 
-import type { SignedQuote } from '../cashu/quotes.ts';
+import type { BoundQuote } from '../cashu/bound-quote.ts';
 
 export type FundingState = 'unfunded' | 'pending' | 'partial' | 'secured';
 
@@ -14,7 +14,7 @@ export type CoordinationRecord = {
   coordinationId: string;
   root: NostrEvent;
   descriptor: NostrEvent;
-  quote: SignedQuote;
+  quote: BoundQuote;
   actions: NostrEvent[];
   funding: FundingState;
   fundingToken: string | null;
@@ -27,6 +27,7 @@ export type CoordinationRecord = {
   locktime: number;
   instructionExpiresAt: number;
   payout: PayoutRecord | null;
+  refundTarget: PayoutRecord | null;
   payoutToken: string | null;
   refundToken: string | null;
   recoveryDelivered: boolean;
@@ -34,8 +35,10 @@ export type CoordinationRecord = {
 
 export type QuoteRecord = {
   digest: string;
-  signed: SignedQuote;
+  format: 'legacy' | 'contract';
+  signed: unknown;
   envelope: string;
+  bound: BoundQuote;
 };
 
 export interface EscrowStore {

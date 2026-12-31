@@ -61,8 +61,10 @@ npm start
 
 The process listens on `LISTEN_HOST`:`LISTEN_PORT` (default
 `127.0.0.1:8787`) and serves `pontmore/escrow-http@1` at
-`SERVICE_BASE_URL`. Point Pontpay at that base URL, or publish the
-descriptor so the client can discover it:
+`SERVICE_BASE_URL`. The previous `/v1` API and
+`openapi/escrow-v1.json` remain available at
+`{SERVICE_BASE_URL}/v1`. Point Pontpay at the contract base URL, or
+publish the descriptor so the client can discover it:
 
 ```bash
 npm run publish:descriptor
@@ -113,9 +115,20 @@ The published descriptor advertises:
 - optional capabilities: `pontmore/payout-bolt11@1`,
   `pontmore/coordination-relay@1`
 
-Funding instructions are NUT-11 P2PK locks. The Bitcoin provider submits
-the locked token to `POST /coordinations/{id}/funding`. Recovery returns
-the refund or original token on `GET /coordinations/{id}/recovery`.
+The published descriptor keeps the previous `version`, `escrow_type`,
+`networks`, `expires_at`, `service.schema`, `d` tag, and
+`pontmore-network:` tags, and adds the contract fields. Schema-only
+descriptor revisions already pinned by a coordination remain valid.
+
+Funding instructions are NUT-11 P2PK locks. The Bitcoin provider first
+sets a refund target with `PUT /coordinations/{id}/refund-target`, then
+submits the locked token to `POST /coordinations/{id}/funding`. Recovery
+returns the refund or original token on `GET /coordinations/{id}/recovery`.
+Accepting participants can retrieve a quote with `GET /quotes/{digest}`.
+
+The previous provider-specific API stays at `/v1`: `POST /v1/quotes`,
+funding instructions, funding, payout, status, refund pickup, and
+`GET /v1/openapi.json`.
 
 ## Protocol fixtures
 

@@ -27,3 +27,8 @@ export function xOnly(pubkey: string): string {
   }
   return hex;
 }
+
+/** True for a 64-hex x-only key or a 66-hex compressed key. */
+export function isCashuPubkey(value: string): boolean {
+  return /^([0-9a-f]{64}|0[23][0-9a-f]{64})$/.test(value.toLowerCase());
+}

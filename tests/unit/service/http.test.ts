@@ -293,6 +293,33 @@ describe('escrow-http service', () => {
       'accepted'
     );
 
+    const digest = quoteCommitment(signed).digest.slice('sha256:'.length);
+    const retrieved = await call(app, {
+      method: 'GET',
+      path: `/quotes/${digest}`,
+      signer: agent,
+    });
+    expect(retrieved.status).toBe(200);
+    expect(retrieved.body).toBe(quoteResponse.body);
+
+    const missingRefund = await call(app, {
+      method: 'GET',
+      path: `/coordinations/${root.id}/funding-instructions`,
+      signer: agent,
+    });
+    expect(missingRefund.status).toBe(409);
+
+    const refundTarget = await call(app, {
+      method: 'PUT',
+      path: `/coordinations/${root.id}/refund-target`,
+      signer: agent,
+      body: {
+        capability: 'pontmore/payout-cashu-p2pk@1',
+        target: { pubkey: `02${agent.pubkey}` },
+      },
+    });
+    expect(refundTarget.status).toBe(204);
+
     const instructions = await call(app, {
       method: 'GET',
       path: `/coordinations/${root.id}/funding-instructions`,
