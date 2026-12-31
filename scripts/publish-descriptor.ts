@@ -18,6 +18,7 @@ try {
     settings: {
       dTag: config.descriptorDTag,
       schemaUrl: config.schemaUrl,
+      baseUrl: config.serviceBaseUrl,
     },
     ttlSeconds: config.descriptorTtlSeconds,
   });

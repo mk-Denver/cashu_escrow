@@ -10,6 +10,7 @@
   },
   "scripts": {
     "build": "tsc -p tsconfig.build.json",
+    "start": "node --import tsx src/operator/main.ts",
     "publish:agent": "node --import tsx scripts/publish-agent.ts",
     "publish:descriptor": "node --import tsx scripts/publish-descriptor.ts",
     "publish:profile": "node --import tsx scripts/publish-profile.ts",

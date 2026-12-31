@@ -3,6 +3,11 @@ import type { NostrEvent } from 'nostr-tools/pure';
 import { EscrowError } from '../errors.ts';
 import { nowSeconds } from '../primitives.ts';
 import {
+  CONTRACT_ID,
+  OPTIONAL_CAPABILITIES,
+  REQUIRED_CAPABILITIES,
+} from '../contract/ids.ts';
+import {
   EscrowDescriptorContent,
   KIND_ESCROW_DESCRIPTOR,
   buildEventContent,
@@ -18,6 +23,7 @@ export type EscrowNetwork = (typeof ESCROW_NETWORKS)[number];
 export type DescriptorSettings = {
   dTag: string;
   schemaUrl: string;
+  baseUrl: string;
 };
 
 export type ParsedDescriptor = {
@@ -79,6 +85,19 @@ export function parseDescriptorEvent(
     ) {
       return null;
     }
+    if (value.startsWith('pontmore-contract:')) {
+      const advertised =
+        content.value.service !== undefined &&
+        'contract' in content.value.service
+          ? content.value.service.contract
+          : undefined;
+      if (
+        advertised === undefined ||
+        value.slice('pontmore-contract:'.length) !== advertised
+      ) {
+        return null;
+      }
+    }
   }
 
   return { dTag, content: content.value };
@@ -90,6 +109,17 @@ export function isDescriptorSelectableAt(
 ): boolean {
   const descriptor = parseDescriptorEvent(event);
   return descriptor !== null && at < descriptor.content.expires_at;
+}
+
+export function advertisedService(settings: DescriptorSettings) {
+  return {
+    contract: CONTRACT_ID,
+    base_url: settings.baseUrl,
+    auth: 'nip98' as const,
+    required_capabilities: [...REQUIRED_CAPABILITIES],
+    optional_capabilities: [...OPTIONAL_CAPABILITIES],
+    schema: { type: 'openapi' as const, url: settings.schemaUrl },
+  };
 }
 
 function signDescriptor(
@@ -108,6 +138,7 @@ function signDescriptor(
     tags: [
       ['d', settings.dTag],
       ...ESCROW_NETWORKS.map((network) => ['t', `pontmore-network:${network}`]),
+      ['t', `pontmore-contract:${CONTRACT_ID}`],
     ],
     content: buildEventContent(
       EscrowDescriptorContent,
@@ -116,7 +147,7 @@ function signDescriptor(
         escrow_type: ESCROW_TYPE,
         networks: [...ESCROW_NETWORKS],
         expires_at: expiresAt,
-        service: { schema: { type: 'openapi', url: settings.schemaUrl } },
+        service: advertisedService(settings),
       },
       { label: 'escrow descriptor' }
     ),

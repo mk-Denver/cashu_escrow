@@ -18,7 +18,8 @@ const signer = createSigner(OPERATOR.nsec);
 const createdAt = 1_800_000_000;
 const settings = {
   dTag: 'cashu-main',
-  schemaUrl: 'https://escrow.example.com/v1/openapi.json',
+  schemaUrl: 'https://escrow.example.com/openapi.json',
+  baseUrl: 'https://escrow.example.com',
 };
 
 describe('escrow descriptor', () => {
@@ -38,6 +39,19 @@ describe('escrow descriptor', () => {
       networks: ['cashu', 'lightning'],
       expires_at: createdAt + 600,
       service: {
+        contract: 'pontmore/escrow-http@1',
+        base_url: settings.baseUrl,
+        auth: 'nip98',
+        required_capabilities: [
+          'pontmore/escrow-http@1',
+          'pontmore/quote@1',
+          'pontmore/funding-cashu-p2pk@1',
+          'pontmore/payout-cashu-p2pk@1',
+        ],
+        optional_capabilities: [
+          'pontmore/payout-bolt11@1',
+          'pontmore/coordination-relay@1',
+        ],
         schema: {
           type: 'openapi',
           url: settings.schemaUrl,
@@ -47,6 +61,10 @@ describe('escrow descriptor', () => {
     expect(event.tags).toContainEqual(['d', settings.dTag]);
     expect(event.tags).toContainEqual(['t', 'pontmore-network:cashu']);
     expect(event.tags).toContainEqual(['t', 'pontmore-network:lightning']);
+    expect(event.tags).toContainEqual([
+      't',
+      'pontmore-contract:pontmore/escrow-http@1',
+    ]);
   });
 
   it('is selectable before expiry and not at or after expiry', () => {

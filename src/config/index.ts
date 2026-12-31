@@ -1,7 +1,13 @@
 import { z } from 'zod';
 
 import { EscrowError } from '../lib/errors.ts';
-import { HttpUrl, HttpsUrl, MAX_SATS, parseUrl } from '../lib/primitives.ts';
+import {
+  HttpUrl,
+  MAX_SATS,
+  SchemaArtifactUrl,
+  ServiceBaseUrl,
+  parseUrl,
+} from '../lib/primitives.ts';
 import { createSigner, type EventSigner } from '../lib/pontmore/signer.ts';
 
 const BooleanString = z
@@ -36,8 +42,11 @@ const Environment = z.object({
   MINT_URL: HttpUrl,
   DESCRIPTOR_D_TAG: z.string().regex(/^[!-~]{1,128}$/),
   DESCRIPTOR_TTL_SECONDS: integerString(1),
-  SERVICE_BASE_URL: HttpUrl,
-  SCHEMA_URL: HttpsUrl,
+  SERVICE_BASE_URL: ServiceBaseUrl,
+  SCHEMA_URL: SchemaArtifactUrl,
+  LISTEN_HOST: z.string().min(1),
+  LISTEN_PORT: integerString(1, 65535),
+  NETWORK_FEE_SATS: integerString(0, MAX_SATS),
 
   FEES_ENABLED: BooleanString,
   OPERATOR_FEE_BPS: integerString(0, 10_000),
@@ -64,6 +73,9 @@ export type AppConfig = {
   descriptorTtlSeconds: number;
   serviceBaseUrl: string;
   schemaUrl: string;
+  listenHost: string;
+  listenPort: number;
+  networkFeeSats: number;
   feesEnabled: boolean;
   operatorFeeBps: number;
   operatorMinFeeSats: number;
@@ -83,7 +95,12 @@ export type AppConfig = {
 export function loadConfig(
   environment: Record<string, string | undefined> = process.env
 ): AppConfig {
-  const parsed = Environment.safeParse(environment);
+  const parsed = Environment.safeParse({
+    LISTEN_HOST: '127.0.0.1',
+    LISTEN_PORT: '8787',
+    NETWORK_FEE_SATS: '0',
+    ...environment,
+  });
   if (!parsed.success) {
     throw new EscrowError(
       'config_invalid',
@@ -117,6 +134,9 @@ export function loadConfig(
     descriptorTtlSeconds: env.DESCRIPTOR_TTL_SECONDS,
     serviceBaseUrl: env.SERVICE_BASE_URL,
     schemaUrl: env.SCHEMA_URL,
+    listenHost: env.LISTEN_HOST,
+    listenPort: env.LISTEN_PORT,
+    networkFeeSats: env.NETWORK_FEE_SATS,
     feesEnabled: env.FEES_ENABLED,
     operatorFeeBps: env.OPERATOR_FEE_BPS,
     operatorMinFeeSats: env.OPERATOR_MIN_FEE_SATS,

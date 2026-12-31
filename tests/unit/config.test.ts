@@ -15,7 +15,7 @@ const environment = () => ({
   DESCRIPTOR_D_TAG: 'cashu-main',
   DESCRIPTOR_TTL_SECONDS: '2592000',
   SERVICE_BASE_URL: 'https://escrow.example.com',
-  SCHEMA_URL: 'https://escrow.example.com/v1/openapi.json',
+  SCHEMA_URL: 'https://escrow.example.com/openapi.json',
   FEES_ENABLED: 'false',
   OPERATOR_FEE_BPS: '100',
   OPERATOR_MIN_FEE_SATS: '3',

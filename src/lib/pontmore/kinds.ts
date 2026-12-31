@@ -10,8 +10,9 @@ import { EscrowError } from '../errors.ts';
 import {
   HexEventId,
   HexPubkey,
-  HttpsUrl,
   OpaqueRef,
+  SchemaArtifactUrl,
+  ServiceBaseUrl,
   UnixSeconds,
 } from '../primitives.ts';
 
@@ -351,6 +352,52 @@ export function parseActionTags(
 
 // ── Discovery events ─────────────────────────────────────────────────────
 
+const SchemaPointer = z
+  .object({
+    type: z.enum(['openapi', 'asyncapi']),
+    url: SchemaArtifactUrl,
+  })
+  .strict();
+
+const CapabilityId = z
+  .string()
+  .regex(
+    /^[a-z0-9]+\/[a-z0-9-]+@[1-9][0-9]*$/,
+    'expected a capability identifier'
+  );
+
+/** Provider-specific PIP-01 service: schema pointer only. */
+export const ProviderSpecificService = z
+  .object({
+    schema: SchemaPointer,
+  })
+  .strict();
+
+/** Common-contract PIP-01 service advertising pontmore/escrow-http@1. */
+export const CommonContractService = z
+  .object({
+    contract: z.literal('pontmore/escrow-http@1'),
+    base_url: ServiceBaseUrl,
+    auth: z.literal('nip98'),
+    required_capabilities: z.array(CapabilityId).min(4).max(32),
+    optional_capabilities: z.array(CapabilityId).max(32),
+    schema: SchemaPointer,
+  })
+  .strict()
+  .refine(
+    (service) =>
+      service.required_capabilities.includes('pontmore/escrow-http@1') &&
+      service.required_capabilities.includes('pontmore/quote@1'),
+    'required capabilities must include the contract and quote'
+  )
+  .refine((service) => {
+    const required = new Set(service.required_capabilities);
+    if (required.size !== service.required_capabilities.length) return false;
+    const optional = new Set(service.optional_capabilities);
+    if (optional.size !== service.optional_capabilities.length) return false;
+    return service.optional_capabilities.every((id) => !required.has(id));
+  }, 'capability lists must be unique and disjoint');
+
 /** kind 30361. Strict: a descriptor must not carry custody-backend details. */
 export const EscrowDescriptorContent = z
   .object({
@@ -359,12 +406,7 @@ export const EscrowDescriptorContent = z
     networks: z.array(LowerId).min(1).max(16),
     expires_at: UnixSeconds,
     service: z
-      .object({
-        schema: z
-          .object({ type: z.enum(['openapi', 'asyncapi']), url: HttpsUrl })
-          .strict(),
-      })
-      .strict()
+      .union([ProviderSpecificService, CommonContractService])
       .optional(),
   })
   .strict()

@@ -12,10 +12,13 @@ import { OPERATOR } from '../support/keys.ts';
 const signer = createSigner(OPERATOR.nsec);
 const createdAt = 1_800_000_000;
 const request = {
-  termsDigest: `sha256:${'a'.repeat(64)}`,
+  profile: 'pontmore/swap@1' as const,
+  network: 'cashu',
+  amount: { value: '10000', unit: 'sat' as const },
+  funding_capability: 'pontmore/funding-cashu-p2pk@1',
+  payout_capability: 'pontmore/payout-cashu-p2pk@1',
+  terms_digest: `sha256:${'a'.repeat(64)}`,
   direction: 'btc_to_fiat' as const,
-  grossSats: 10_000,
-  payoutType: 'cashu_p2pk' as const,
 };
 const policy = {
   feesEnabled: true,
@@ -24,6 +27,8 @@ const policy = {
   minCoordinationSats: 100,
   refundFeeMode: 'network_only' as const,
   ttlSeconds: 600,
+  networks: ['cashu', 'lightning'],
+  networkFeeSats: 2,
 };
 const createQuote = (
   overrides: Partial<Parameters<typeof createSignedQuote>[0]> = {}
@@ -33,7 +38,6 @@ const createQuote = (
     policy,
     signer,
     createdAt,
-    networkCostSats: 2,
     ...overrides,
   });
 
@@ -42,17 +46,20 @@ describe('signed quotes', () => {
     const signed = createQuote();
 
     expect(signed.quote).toEqual({
+      contract: 'pontmore/escrow-http@1',
       profile: 'pontmore/swap@1',
-      terms_digest: request.termsDigest,
-      direction: request.direction,
-      gross_sats: 10_000,
-      operator_fee_sats: 100,
-      network_cost_sats: 2,
+      network: 'cashu',
+      amount: { value: '10000', unit: 'sat' },
+      funding_capability: 'pontmore/funding-cashu-p2pk@1',
+      payout_capability: 'pontmore/payout-cashu-p2pk@1',
+      gross: { value: '10000', unit: 'sat' },
+      operator_fee: { value: '100', unit: 'sat' },
+      network_fee: { value: '0', unit: 'sat' },
+      payout: { value: '9900', unit: 'sat' },
       fee_bearer: 'recipient',
-      refund_fee_mode: 'network_only',
       expires_at: createdAt + 600,
-      payout_type: 'cashu_p2pk',
-      payout_sats: 9_898,
+      terms_digest: request.terms_digest,
+      direction: request.direction,
     });
     expect(verifySignedQuote(signed, OPERATOR.pubkey, createdAt + 599)).toBe(
       true
@@ -62,28 +69,30 @@ describe('signed quotes', () => {
     );
   });
 
-  it('uses payout_min_sats for a Lightning quote', () => {
+  it('includes a network fee for a Lightning payout quote', () => {
     const signed = createSignedQuote({
-      request: { ...request, payoutType: 'bolt11' },
+      request: {
+        ...request,
+        payout_capability: 'pontmore/payout-bolt11@1',
+      },
       policy: { ...policy, feesEnabled: false },
       signer,
       createdAt,
-      networkCostSats: 2,
     });
 
     expect(signed.quote).toMatchObject({
-      payout_type: 'bolt11',
-      operator_fee_sats: 0,
-      payout_min_sats: 9_998,
+      payout_capability: 'pontmore/payout-bolt11@1',
+      operator_fee: { value: '0', unit: 'sat' },
+      network_fee: { value: '2', unit: 'sat' },
+      payout: { value: '9998', unit: 'sat' },
     });
-    expect(signed.quote).not.toHaveProperty('payout_sats');
   });
 
   it('rejects amount and signature tampering', () => {
     const signed = createQuote();
     const amountTampered = {
       ...signed,
-      quote: { ...signed.quote, gross_sats: 20_000 },
+      quote: { ...signed.quote, gross: { value: '20000', unit: 'sat' } },
     };
     const signatureTampered = {
       ...signed,
@@ -104,7 +113,7 @@ describe('signed quotes', () => {
     const commitment = quoteCommitment(signed);
 
     expect(Buffer.from(bytes).toString('utf8')).toBe(
-      `{"profile":"pontmore/swap@1","terms_digest":"${request.termsDigest}","direction":"btc_to_fiat","gross_sats":10000,"operator_fee_sats":100,"network_cost_sats":2,"payout_sats":9898,"payout_type":"cashu_p2pk","fee_bearer":"recipient","refund_fee_mode":"network_only","expires_at":1800000600}`
+      `{"contract":"pontmore/escrow-http@1","profile":"pontmore/swap@1","network":"cashu","amount":{"value":"10000","unit":"sat"},"funding_capability":"pontmore/funding-cashu-p2pk@1","payout_capability":"pontmore/payout-cashu-p2pk@1","gross":{"value":"10000","unit":"sat"},"operator_fee":{"value":"100","unit":"sat"},"network_fee":{"value":"0","unit":"sat"},"payout":{"value":"9900","unit":"sat"},"fee_bearer":"recipient","expires_at":1800000600,"terms_digest":"${request.terms_digest}","direction":"btc_to_fiat"}`
     );
     expect(commitment).toMatchObject({
       algorithm: 'sha256-bytes@1',
@@ -115,11 +124,10 @@ describe('signed quotes', () => {
   it('refuses uneconomic coordinations before signing', () => {
     expect(() =>
       createSignedQuote({
-        request: { ...request, grossSats: 99 },
+        request: { ...request, amount: { value: '99', unit: 'sat' } },
         policy,
         signer,
         createdAt,
-        networkCostSats: 2,
       })
     ).toThrowError(/below the minimum/);
   });
