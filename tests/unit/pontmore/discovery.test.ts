@@ -39,25 +39,13 @@ describe('escrow descriptor', () => {
       networks: ['cashu', 'lightning'],
       expires_at: createdAt + 600,
       service: {
-        contract: 'pontmore/escrow-http@1',
-        base_url: settings.baseUrl,
-        auth: 'nip98',
-        required_capabilities: [
-          'pontmore/escrow-http@1',
-          'pontmore/quote@1',
-          'pontmore/funding-cashu-p2pk@1',
-          'pontmore/payout-cashu-p2pk@1',
-        ],
-        optional_capabilities: [
-          'pontmore/payout-bolt11@1',
-          'pontmore/coordination-relay@1',
-        ],
         schema: {
           type: 'openapi',
           url: settings.schemaUrl,
         },
       },
     });
+    expect(descriptor?.contract).toBe('pontmore/escrow-http@1');
     expect(event.tags).toContainEqual(['d', settings.dTag]);
     expect(event.tags).toContainEqual(['t', 'pontmore-network:cashu']);
     expect(event.tags).toContainEqual(['t', 'pontmore-network:lightning']);
@@ -126,6 +114,61 @@ describe('escrow descriptor', () => {
     });
 
     expect(parseDescriptorEvent(tampered)).toBeNull();
+  });
+
+  it('still accepts a schema-only descriptor and an older contract-shaped revision', () => {
+    const schemaOnly = signer.sign({
+      kind: 30361,
+      created_at: createdAt,
+      tags: [
+        ['d', settings.dTag],
+        ['t', 'pontmore-network:cashu'],
+        ['t', 'pontmore-network:lightning'],
+      ],
+      content: JSON.stringify({
+        version: 1,
+        escrow_type: 'cashu_escrow',
+        networks: ['cashu', 'lightning'],
+        expires_at: createdAt + 600,
+        service: {
+          schema: { type: 'openapi', url: settings.schemaUrl },
+        },
+      }),
+    });
+    const older = signer.sign({
+      kind: 30361,
+      created_at: createdAt,
+      tags: [
+        ['d', settings.dTag],
+        ['t', 'pontmore-network:cashu'],
+        ['t', 'pontmore-network:lightning'],
+        ['t', 'pontmore-contract:pontmore/escrow-http@1'],
+      ],
+      content: JSON.stringify({
+        version: 1,
+        escrow_type: 'cashu_escrow',
+        networks: ['cashu', 'lightning'],
+        expires_at: createdAt + 600,
+        service: {
+          contract: 'pontmore/escrow-http@1',
+          base_url: settings.baseUrl,
+          auth: 'nip98',
+          required_capabilities: [
+            'pontmore/escrow-http@1',
+            'pontmore/quote@1',
+            'pontmore/funding-cashu-p2pk@1',
+            'pontmore/payout-cashu-p2pk@1',
+          ],
+          optional_capabilities: [],
+          schema: { type: 'openapi', url: settings.schemaUrl },
+        },
+      }),
+    });
+
+    expect(parseDescriptorEvent(schemaOnly)?.contract).toBeNull();
+    expect(parseDescriptorEvent(older)?.contract).toBe(
+      'pontmore/escrow-http@1'
+    );
   });
 });
 

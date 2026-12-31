@@ -2,11 +2,7 @@ import type { NostrEvent } from 'nostr-tools/pure';
 
 import { EscrowError } from '../errors.ts';
 import { nowSeconds } from '../primitives.ts';
-import {
-  CONTRACT_ID,
-  OPTIONAL_CAPABILITIES,
-  REQUIRED_CAPABILITIES,
-} from '../contract/ids.ts';
+import { CONTRACT_ID } from '../contract/ids.ts';
 import {
   EscrowDescriptorContent,
   KIND_ESCROW_DESCRIPTOR,
@@ -23,12 +19,13 @@ export type EscrowNetwork = (typeof ESCROW_NETWORKS)[number];
 export type DescriptorSettings = {
   dTag: string;
   schemaUrl: string;
-  baseUrl: string;
+  baseUrl?: string;
 };
 
 export type ParsedDescriptor = {
   dTag: string;
   content: DescriptorContent;
+  contract: string | null;
 };
 
 export function buildDescriptorEvent(input: {
@@ -76,6 +73,7 @@ export function parseDescriptorEvent(
   }
 
   const networks = new Set(content.value.networks);
+  const contractTags: string[] = [];
   for (const tag of event.tags) {
     const value = tag[1];
     if (tag[0] !== 't' || value === undefined) continue;
@@ -86,21 +84,29 @@ export function parseDescriptorEvent(
       return null;
     }
     if (value.startsWith('pontmore-contract:')) {
-      const advertised =
-        content.value.service !== undefined &&
-        'contract' in content.value.service
-          ? content.value.service.contract
-          : undefined;
-      if (
-        advertised === undefined ||
-        value.slice('pontmore-contract:'.length) !== advertised
-      ) {
-        return null;
-      }
+      contractTags.push(value.slice('pontmore-contract:'.length));
     }
   }
 
-  return { dTag, content: content.value };
+  const contentContract =
+    content.value.service !== undefined && 'contract' in content.value.service
+      ? content.value.service.contract
+      : null;
+  if (contractTags.length > 1) return null;
+  const tagged = contractTags[0] ?? null;
+  if (
+    tagged !== null &&
+    contentContract !== null &&
+    tagged !== contentContract
+  ) {
+    return null;
+  }
+
+  return {
+    dTag,
+    content: content.value,
+    contract: tagged ?? contentContract,
+  };
 }
 
 export function isDescriptorSelectableAt(
@@ -109,17 +115,6 @@ export function isDescriptorSelectableAt(
 ): boolean {
   const descriptor = parseDescriptorEvent(event);
   return descriptor !== null && at < descriptor.content.expires_at;
-}
-
-export function advertisedService(settings: DescriptorSettings) {
-  return {
-    contract: CONTRACT_ID,
-    base_url: settings.baseUrl,
-    auth: 'nip98' as const,
-    required_capabilities: [...REQUIRED_CAPABILITIES],
-    optional_capabilities: [...OPTIONAL_CAPABILITIES],
-    schema: { type: 'openapi' as const, url: settings.schemaUrl },
-  };
 }
 
 function signDescriptor(
@@ -147,7 +142,9 @@ function signDescriptor(
         escrow_type: ESCROW_TYPE,
         networks: [...ESCROW_NETWORKS],
         expires_at: expiresAt,
-        service: advertisedService(settings),
+        service: {
+          schema: { type: 'openapi', url: settings.schemaUrl },
+        },
       },
       { label: 'escrow descriptor' }
     ),

@@ -106,19 +106,18 @@ Pontpay instance can talk to this operator without a public certificate.
 
 ## Contract advertisement
 
-The published descriptor advertises:
+The published descriptor stays upstream-shaped. `service` contains only
+`schema`, and `service.schema.url` points at the contract OpenAPI whose
+`servers[0].url` is `SERVICE_BASE_URL`. The contract is advertised with:
 
-- `service.contract`: `pontmore/escrow-http@1`
-- `service.auth`: `nip98`
-- required capabilities: `pontmore/escrow-http@1`, `pontmore/quote@1`,
-  `pontmore/funding-cashu-p2pk@1`, `pontmore/payout-cashu-p2pk@1`
-- optional capabilities: `pontmore/payout-bolt11@1`,
-  `pontmore/coordination-relay@1`
+```text
+["t", "pontmore-contract:pontmore/escrow-http@1"]
+```
 
-The published descriptor keeps the previous `version`, `escrow_type`,
-`networks`, `expires_at`, `service.schema`, `d` tag, and
-`pontmore-network:` tags, and adds the contract fields. Schema-only
-descriptor revisions already pinned by a coordination remain valid.
+beside the existing `pontmore-network:` tags. Capabilities, auth, and
+`base_url` come from `GET /interface`. Older schema-only descriptors and
+the earlier contract-shaped descriptor revision still validate when a
+coordination pins them.
 
 Funding instructions are NUT-11 P2PK locks. The Bitcoin provider first
 sets a refund target with `PUT /coordinations/{id}/refund-target`, then
