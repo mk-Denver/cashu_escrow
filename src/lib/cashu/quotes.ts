@@ -5,14 +5,6 @@ import { z } from 'zod';
 
 import { EscrowError } from '../errors.ts';
 import {
-  CONTRACT_ID,
-  FUNDING_CASHU_P2PK,
-  PAYOUT_BOLT11,
-  PAYOUT_CASHU_P2PK,
-  isFundingCapability,
-  isPayoutCapability,
-} from '../contract/ids.ts';
-import {
   CommitmentDigest,
   commitBytes,
   type Commitment,
@@ -20,64 +12,42 @@ import {
 import { HexPubkey, MAX_SATS, UnixSeconds } from '../primitives.ts';
 import type { EventSigner } from '../pontmore/signer.ts';
 import { DIRECTIONS, PROFILE_ID, type Direction } from '../profiles/swap-v1.ts';
-import { computeFees, type RefundFeeMode } from './fees.ts';
+import { REFUND_FEE_MODES, computeFees, type RefundFeeMode } from './fees.ts';
 
-const PositiveSatsString = z
-  .string()
-  .regex(/^[1-9][0-9]*$/)
-  .refine((value) => Number(value) <= MAX_SATS);
+export const PAYOUT_TYPES = ['cashu_p2pk', 'bolt11'] as const;
+export type PayoutType = (typeof PAYOUT_TYPES)[number];
 
-const NonNegativeSatsString = z
-  .string()
-  .regex(/^(0|[1-9][0-9]*)$/)
-  .refine((value) => Number(value) <= MAX_SATS);
+const NonNegativeSats = z.number().int().min(0).max(MAX_SATS);
+const PositiveSats = z.number().int().positive().max(MAX_SATS);
 
-export const SatAmount = z
-  .object({
-    value: PositiveSatsString,
-    unit: z.literal('sat'),
-  })
-  .strict();
-export type SatAmount = z.infer<typeof SatAmount>;
-
-export const SatAmountNonNegative = z
-  .object({
-    value: NonNegativeSatsString,
-    unit: z.literal('sat'),
-  })
-  .strict();
-
-export const QuoteRequest = z
+const QuoteBase = z
   .object({
     profile: z.literal(PROFILE_ID),
-    network: z.string().min(1),
-    amount: SatAmount,
-    funding_capability: z.string().min(1),
-    payout_capability: z.string().min(1),
-    terms_digest: CommitmentDigest.optional(),
-    direction: z.enum(DIRECTIONS).optional(),
-  })
-  .strict();
-export type QuoteRequest = z.infer<typeof QuoteRequest>;
-
-export const Quote = z
-  .object({
-    contract: z.literal(CONTRACT_ID),
-    profile: z.literal(PROFILE_ID),
-    network: z.string().min(1),
-    amount: SatAmount,
-    funding_capability: z.string().min(1),
-    payout_capability: z.string().min(1),
-    gross: SatAmount,
-    operator_fee: SatAmountNonNegative,
-    network_fee: SatAmountNonNegative,
-    payout: SatAmount,
-    fee_bearer: z.enum(['funder', 'recipient']),
+    terms_digest: CommitmentDigest,
+    direction: z.enum(DIRECTIONS),
+    gross_sats: PositiveSats,
+    operator_fee_sats: NonNegativeSats,
+    network_cost_sats: NonNegativeSats,
+    fee_bearer: z.literal('recipient'),
+    refund_fee_mode: z.enum(REFUND_FEE_MODES),
     expires_at: UnixSeconds,
-    terms_digest: CommitmentDigest.optional(),
-    direction: z.enum(DIRECTIONS).optional(),
   })
   .strict();
+
+const CashuQuote = QuoteBase.extend({
+  payout_type: z.literal('cashu_p2pk'),
+  payout_sats: PositiveSats,
+});
+
+const Bolt11Quote = QuoteBase.extend({
+  payout_type: z.literal('bolt11'),
+  payout_min_sats: PositiveSats,
+});
+
+export const Quote = z.discriminatedUnion('payout_type', [
+  CashuQuote,
+  Bolt11Quote,
+]);
 export type Quote = z.infer<typeof Quote>;
 
 export const SignedQuote = z
@@ -96,8 +66,13 @@ export type QuotePolicy = {
   minCoordinationSats: number;
   refundFeeMode: RefundFeeMode;
   ttlSeconds: number;
-  networks: readonly string[];
-  networkFeeSats: number;
+};
+
+export type QuoteRequest = {
+  termsDigest: string;
+  direction: Direction;
+  grossSats: number;
+  payoutType: PayoutType;
 };
 
 export function createSignedQuote(input: {
@@ -105,90 +80,59 @@ export function createSignedQuote(input: {
   policy: QuotePolicy;
   signer: EventSigner;
   createdAt: number;
+  networkCostSats: number;
 }): SignedQuote {
-  const request = parseQuoteRequest(input.request);
-  if (request.profile !== PROFILE_ID) {
-    throw new EscrowError('content_invalid', 'quote profile is unsupported');
-  }
-  if (!input.policy.networks.includes(request.network)) {
-    throw new EscrowError('content_invalid', 'quote network is not advertised');
-  }
-  if (!isFundingCapability(request.funding_capability)) {
-    throw new EscrowError(
-      'content_invalid',
-      'funding capability is not advertised'
-    );
-  }
-  if (!isPayoutCapability(request.payout_capability)) {
-    throw new EscrowError(
-      'content_invalid',
-      'payout capability is not advertised'
-    );
-  }
-  if (request.direction === undefined) {
-    throw new EscrowError(
-      'content_invalid',
-      'direction is required for pontmore/swap@1'
-    );
-  }
-  if (request.terms_digest === undefined) {
-    throw new EscrowError(
-      'content_invalid',
-      'terms_digest is required for pontmore/swap@1'
-    );
-  }
-
-  const amount = Number(request.amount.value);
+  const { request, policy } = input;
   if (
-    !Number.isSafeInteger(input.policy.minCoordinationSats) ||
-    input.policy.minCoordinationSats <= 0 ||
-    amount < input.policy.minCoordinationSats
+    !Number.isSafeInteger(policy.minCoordinationSats) ||
+    policy.minCoordinationSats <= 0 ||
+    request.grossSats < policy.minCoordinationSats
   ) {
     throw new EscrowError(
       'content_invalid',
       'gross amount is below the minimum coordination amount'
     );
   }
-  if (
-    !Number.isSafeInteger(input.policy.ttlSeconds) ||
-    input.policy.ttlSeconds <= 0
-  ) {
+  if (!Number.isSafeInteger(policy.ttlSeconds) || policy.ttlSeconds <= 0) {
     throw new EscrowError('config_invalid', 'quote TTL is invalid');
   }
   if (!UnixSeconds.safeParse(input.createdAt).success) {
     throw new EscrowError('content_invalid', 'quote creation time is invalid');
   }
 
-  const networkCost =
-    request.payout_capability === PAYOUT_BOLT11
-      ? input.policy.networkFeeSats
-      : 0;
   const fees = computeFees({
-    gross: amount,
-    bps: input.policy.operatorFeeBps,
-    minFee: input.policy.operatorMinFeeSats,
-    enabled: input.policy.feesEnabled,
-    networkCost,
+    gross: request.grossSats,
+    bps: policy.operatorFeeBps,
+    minFee: policy.operatorMinFeeSats,
+    enabled: policy.feesEnabled,
+    networkCost: input.networkCostSats,
     operation: 'settlement',
-    refundFeeMode: input.policy.refundFeeMode,
+    refundFeeMode: policy.refundFeeMode,
   });
-
-  const quote = parseQuote({
-    contract: CONTRACT_ID,
+  const common = {
     profile: PROFILE_ID,
-    network: request.network,
-    amount: request.amount,
-    funding_capability: request.funding_capability,
-    payout_capability: request.payout_capability,
-    gross: sat(fees.gross),
-    operator_fee: satNonNegative(fees.operatorFee),
-    network_fee: satNonNegative(fees.networkCost),
-    payout: sat(fees.payout),
-    fee_bearer: 'recipient',
-    expires_at: input.createdAt + input.policy.ttlSeconds,
-    terms_digest: request.terms_digest,
+    terms_digest: request.termsDigest,
     direction: request.direction,
-  });
+    gross_sats: fees.gross,
+    operator_fee_sats: fees.operatorFee,
+    network_cost_sats: fees.networkCost,
+    fee_bearer: 'recipient' as const,
+    refund_fee_mode: policy.refundFeeMode,
+    expires_at: input.createdAt + policy.ttlSeconds,
+  };
+  const quote = parseQuote(
+    request.payoutType === 'cashu_p2pk'
+      ? {
+          ...common,
+          payout_type: request.payoutType,
+          payout_sats: fees.payout,
+        }
+      : {
+          ...common,
+          payout_type: request.payoutType,
+          payout_min_sats: fees.payout,
+        }
+  );
 
   const signature = input.signer.signDigest(hash(canonicalQuoteBytes(quote)));
   return parseSignedQuote({
@@ -236,10 +180,10 @@ export function canonicalQuoteBytes(input: unknown): Uint8Array {
   return Buffer.from(JSON.stringify(canonicalQuoteObject(quote)), 'utf8');
 }
 
-/** Exact UTF-8 signed-quote envelope bytes returned by POST /quotes. */
-export function signedQuoteBytes(input: unknown): Uint8Array {
+/** Commitment placed in the coordination root as `commitments.quote`. */
+export function quoteCommitment(input: unknown): Commitment {
   const signed = parseSignedQuote(input);
-  return Buffer.from(
+  const bytes = Buffer.from(
     JSON.stringify({
       quote: canonicalQuoteObject(signed.quote),
       pubkey: signed.pubkey,
@@ -247,57 +191,27 @@ export function signedQuoteBytes(input: unknown): Uint8Array {
     }),
     'utf8'
   );
+  return commitBytes(bytes);
 }
 
-/** Commitment placed in the coordination root as `commitments.quote`. */
-export function quoteCommitment(input: unknown): Commitment {
-  return commitBytes(signedQuoteBytes(input));
-}
-
-export function parseQuoteRequest(input: unknown): QuoteRequest {
-  const request = QuoteRequest.safeParse(input);
-  if (!request.success) {
-    throw new EscrowError('content_invalid', 'quote request failed its schema');
-  }
-  return request.data;
-}
-
-function canonicalQuoteObject(quote: Quote): Record<string, unknown> {
-  const object: Record<string, unknown> = {
-    contract: quote.contract,
+function canonicalQuoteObject(quote: Quote): Record<string, string | number> {
+  const payout =
+    quote.payout_type === 'cashu_p2pk'
+      ? { payout_sats: quote.payout_sats }
+      : { payout_min_sats: quote.payout_min_sats };
+  return {
     profile: quote.profile,
-    network: quote.network,
-    amount: { value: quote.amount.value, unit: quote.amount.unit },
-    funding_capability: quote.funding_capability,
-    payout_capability: quote.payout_capability,
-    gross: { value: quote.gross.value, unit: quote.gross.unit },
-    operator_fee: {
-      value: quote.operator_fee.value,
-      unit: quote.operator_fee.unit,
-    },
-    network_fee: {
-      value: quote.network_fee.value,
-      unit: quote.network_fee.unit,
-    },
-    payout: { value: quote.payout.value, unit: quote.payout.unit },
+    terms_digest: quote.terms_digest,
+    direction: quote.direction,
+    gross_sats: quote.gross_sats,
+    operator_fee_sats: quote.operator_fee_sats,
+    network_cost_sats: quote.network_cost_sats,
+    ...payout,
+    payout_type: quote.payout_type,
     fee_bearer: quote.fee_bearer,
+    refund_fee_mode: quote.refund_fee_mode,
     expires_at: quote.expires_at,
   };
-  if (quote.terms_digest !== undefined) {
-    object.terms_digest = quote.terms_digest;
-  }
-  if (quote.direction !== undefined) {
-    object.direction = quote.direction;
-  }
-  return object;
-}
-
-function sat(value: number): SatAmount {
-  return { value: String(value), unit: 'sat' };
-}
-
-function satNonNegative(value: number): { value: string; unit: 'sat' } {
-  return { value: String(value), unit: 'sat' };
 }
 
 function hash(bytes: Uint8Array): Uint8Array {
@@ -319,6 +233,3 @@ function parseSignedQuote(input: unknown): SignedQuote {
   }
   return signed.data;
 }
-
-export { FUNDING_CASHU_P2PK, PAYOUT_CASHU_P2PK, PAYOUT_BOLT11 };
-export type { Direction };

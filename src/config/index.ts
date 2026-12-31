@@ -1,11 +1,12 @@
 import { z } from 'zod';
+import { resolve } from 'node:path';
 
 import { EscrowError } from '../lib/errors.ts';
 import {
   HttpUrl,
   MAX_SATS,
   SchemaArtifactUrl,
-  ServiceBaseUrl,
+  isLoopbackHost,
   parseUrl,
 } from '../lib/primitives.ts';
 import { createSigner, type EventSigner } from '../lib/pontmore/signer.ts';
@@ -28,12 +29,27 @@ const RelayList = z
     z
       .array(
         z.string().refine((value) => {
-          const protocol = parseUrl(value)?.protocol;
-          return protocol === 'wss:' || protocol === 'ws:';
+          const url = parseUrl(value);
+          return (
+            url?.protocol === 'wss:' ||
+            (url?.protocol === 'ws:' && isLoopbackHost(url.hostname))
+          );
         }, 'expected a ws(s) relay URL')
       )
       .min(1)
   );
+
+const ServiceBaseUrl = HttpUrl.refine((value) => {
+  const url = parseUrl(value);
+  return (
+    url !== null &&
+    (url.pathname === '/' || url.pathname === '') &&
+    url.search === '' &&
+    url.hash === '' &&
+    url.username === '' &&
+    url.password === ''
+  );
+}, 'expected a service origin without path, query, credentials, or fragment');
 
 const Environment = z.object({
   NOSTR_RELAYS: RelayList,
@@ -43,10 +59,9 @@ const Environment = z.object({
   DESCRIPTOR_D_TAG: z.string().regex(/^[!-~]{1,128}$/),
   DESCRIPTOR_TTL_SECONDS: integerString(1),
   SERVICE_BASE_URL: ServiceBaseUrl,
+  SERVICE_LISTEN_HOST: z.string().min(1),
+  SERVICE_LISTEN_PORT: integerString(1, 65_535),
   SCHEMA_URL: SchemaArtifactUrl,
-  LISTEN_HOST: z.string().min(1),
-  LISTEN_PORT: integerString(1, 65535),
-  NETWORK_FEE_SATS: integerString(0, MAX_SATS),
 
   FEES_ENABLED: BooleanString,
   OPERATOR_FEE_BPS: integerString(0, 10_000),
@@ -56,12 +71,14 @@ const Environment = z.object({
   RETURN_LN_OVERAGE: BooleanString,
   OPERATOR_LN_ADDRESS: z.string().min(1),
   QUOTE_TTL_SECONDS: integerString(1),
+  QUOTE_NETWORK_COST_SATS: integerString(0, MAX_SATS),
   DEFAULT_PAYOUT_TYPE: z.enum(['cashu_p2pk', 'bolt11']),
 
   RELEASE_SAFETY_MARGIN_SECONDS: integerString(1),
   DISPUTE_WINDOW_SECONDS: integerString(1),
   MIN_LOCKTIME_SECONDS: integerString(1),
   CUSTODY_STORE_PATH: z.string().min(1),
+  OPERATOR_STORE_PATH: z.string().min(1),
 });
 
 export type AppConfig = {
@@ -72,10 +89,9 @@ export type AppConfig = {
   descriptorDTag: string;
   descriptorTtlSeconds: number;
   serviceBaseUrl: string;
+  serviceListenHost: string;
+  serviceListenPort: number;
   schemaUrl: string;
-  listenHost: string;
-  listenPort: number;
-  networkFeeSats: number;
   feesEnabled: boolean;
   operatorFeeBps: number;
   operatorMinFeeSats: number;
@@ -84,23 +100,20 @@ export type AppConfig = {
   returnLnOverage: boolean;
   operatorLnAddress: string;
   quoteTtlSeconds: number;
+  quoteNetworkCostSats: number;
   defaultPayoutType: 'cashu_p2pk' | 'bolt11';
   releaseSafetyMarginSeconds: number;
   disputeWindowSeconds: number;
   minLocktimeSeconds: number;
   custodyStorePath: string;
+  operatorStorePath: string;
 };
 
 /** Parse the process environment once and return only typed application data. */
 export function loadConfig(
   environment: Record<string, string | undefined> = process.env
 ): AppConfig {
-  const parsed = Environment.safeParse({
-    LISTEN_HOST: '127.0.0.1',
-    LISTEN_PORT: '8787',
-    NETWORK_FEE_SATS: '0',
-    ...environment,
-  });
+  const parsed = Environment.safeParse(environment);
   if (!parsed.success) {
     throw new EscrowError(
       'config_invalid',
@@ -124,6 +137,12 @@ export function loadConfig(
       'operator minimum fee exceeds the minimum coordination amount'
     );
   }
+  if (resolve(env.CUSTODY_STORE_PATH) === resolve(env.OPERATOR_STORE_PATH)) {
+    throw new EscrowError(
+      'config_invalid',
+      'custody and operator store paths must differ'
+    );
+  }
 
   return Object.freeze({
     nostrRelays: Object.freeze(env.NOSTR_RELAYS),
@@ -133,10 +152,9 @@ export function loadConfig(
     descriptorDTag: env.DESCRIPTOR_D_TAG,
     descriptorTtlSeconds: env.DESCRIPTOR_TTL_SECONDS,
     serviceBaseUrl: env.SERVICE_BASE_URL,
+    serviceListenHost: env.SERVICE_LISTEN_HOST,
+    serviceListenPort: env.SERVICE_LISTEN_PORT,
     schemaUrl: env.SCHEMA_URL,
-    listenHost: env.LISTEN_HOST,
-    listenPort: env.LISTEN_PORT,
-    networkFeeSats: env.NETWORK_FEE_SATS,
     feesEnabled: env.FEES_ENABLED,
     operatorFeeBps: env.OPERATOR_FEE_BPS,
     operatorMinFeeSats: env.OPERATOR_MIN_FEE_SATS,
@@ -145,10 +163,12 @@ export function loadConfig(
     returnLnOverage: env.RETURN_LN_OVERAGE,
     operatorLnAddress: env.OPERATOR_LN_ADDRESS,
     quoteTtlSeconds: env.QUOTE_TTL_SECONDS,
+    quoteNetworkCostSats: env.QUOTE_NETWORK_COST_SATS,
     defaultPayoutType: env.DEFAULT_PAYOUT_TYPE,
     releaseSafetyMarginSeconds: env.RELEASE_SAFETY_MARGIN_SECONDS,
     disputeWindowSeconds: env.DISPUTE_WINDOW_SECONDS,
     minLocktimeSeconds: env.MIN_LOCKTIME_SECONDS,
     custodyStorePath: env.CUSTODY_STORE_PATH,
+    operatorStorePath: env.OPERATOR_STORE_PATH,
   });
 }

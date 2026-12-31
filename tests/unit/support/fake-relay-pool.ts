@@ -21,10 +21,16 @@ export type FakeRelayPool = RelayPool & {
   readonly closed: readonly string[];
   /** Seed an event as if a relay already had it. */
   seed(event: NostrEvent): void;
+  /** Change which relays reject publishes. */
+  setRejecting(relays: readonly string[]): void;
 };
 
 export function createFakeRelayPool(
-  options: { rejectingRelays?: readonly string[] } = {}
+  options: {
+    rejectingRelays?: readonly string[];
+    beforeQuery?: (filter: Filter) => Promise<void> | void;
+    replayOnSubscribe?: boolean;
+  } = {}
 ): FakeRelayPool {
   const rejecting = new Set(options.rejectingRelays ?? []);
   const stored: NostrEvent[] = [];
@@ -44,6 +50,10 @@ export function createFakeRelayPool(
     stored,
     closed,
     seed: store,
+    setRejecting(relays) {
+      rejecting.clear();
+      for (const relay of relays) rejecting.add(relay);
+    },
 
     publish(relays: string[], event: NostrEvent): Promise<string>[] {
       return relays.map((url) => {
@@ -53,7 +63,8 @@ export function createFakeRelayPool(
       });
     },
 
-    querySync(_relays: string[], filter: Filter): Promise<NostrEvent[]> {
+    async querySync(_relays: string[], filter: Filter): Promise<NostrEvent[]> {
+      await options.beforeQuery?.(filter);
       return Promise.resolve(
         stored.filter((event) => matchFilter(filter, event))
       );
@@ -65,8 +76,10 @@ export function createFakeRelayPool(
       params: SubscribeManyParams
     ): SubCloser {
       const onevent = params.onevent ?? ((): void => undefined);
-      for (const event of stored) {
-        if (matchFilter(filter, event)) onevent(event);
+      if (options.replayOnSubscribe !== false) {
+        for (const event of stored) {
+          if (matchFilter(filter, event)) onevent(event);
+        }
       }
 
       const listener = { filter, onevent };

@@ -11,7 +11,7 @@
   "x-pontmore-profiles": ["pontmore/swap@1"],
   "x-pontmore-lock-mechanism": {
     "type": "p2pk_timelock",
-    "required_nuts": [7, 10, 11]
+    "required_nuts": [7, 10, 11, 12]
   },
   "x-pontmore-timing": {
     "min_locktime_seconds": 1800,
@@ -58,11 +58,13 @@
       "expires_at"
     ],
     "signed_quote_envelope_field_order": ["quote", "pubkey", "signature"],
+    "terms_binding": "terms_digest must equal the coordination root commitments.private_terms digest",
     "root_binding": "commitments.quote is sha256-bytes@1 over the UTF-8 signed-quote envelope"
   },
   "x-pontmore-expiry-recovery": {
     "public_refund_requires": "core/authorize_refund or a valid authorize_refund resolution effect",
-    "bare_expiry": "The verified Bitcoin provider may retrieve the original token as private recovery material, but the service publishes no core/refund.",
+    "bare_expiry": "On an undisputed, unforked coordination, the verified Bitcoin provider may retrieve the original token as private recovery material, but the service publishes no core/refund.",
+    "freeze_behavior": "During an active dispute or fork, the service observes expiry and privately notifies participants without delivering the original token.",
     "completion_before_core_refund": [
       "immediate NUT-07 UNSPENT result",
       "authenticated delivery of the original token to the root-derived Bitcoin provider"
@@ -92,7 +94,10 @@
             }
           },
           "401": { "$ref": "#/components/responses/Unauthorized" },
-          "422": { "$ref": "#/components/responses/InvalidRequest" }
+          "429": { "$ref": "#/components/responses/RateLimited" },
+          "422": { "$ref": "#/components/responses/InvalidRequest" },
+          "500": { "$ref": "#/components/responses/InternalError" },
+          "503": { "$ref": "#/components/responses/ServiceUnavailable" }
         }
       }
     },
@@ -113,8 +118,11 @@
             }
           },
           "401": { "$ref": "#/components/responses/Unauthorized" },
+          "403": { "$ref": "#/components/responses/Forbidden" },
           "404": { "$ref": "#/components/responses/NotFound" },
-          "409": { "$ref": "#/components/responses/Conflict" }
+          "409": { "$ref": "#/components/responses/Conflict" },
+          "500": { "$ref": "#/components/responses/InternalError" },
+          "503": { "$ref": "#/components/responses/ServiceUnavailable" }
         }
       }
     },
@@ -142,9 +150,12 @@
             }
           },
           "401": { "$ref": "#/components/responses/Unauthorized" },
+          "403": { "$ref": "#/components/responses/Forbidden" },
           "404": { "$ref": "#/components/responses/NotFound" },
           "409": { "$ref": "#/components/responses/Conflict" },
-          "422": { "$ref": "#/components/responses/InvalidRequest" }
+          "422": { "$ref": "#/components/responses/InvalidRequest" },
+          "500": { "$ref": "#/components/responses/InternalError" },
+          "503": { "$ref": "#/components/responses/ServiceUnavailable" }
         }
       }
     },
@@ -165,9 +176,12 @@
         "responses": {
           "204": { "description": "Payout target accepted" },
           "401": { "$ref": "#/components/responses/Unauthorized" },
+          "403": { "$ref": "#/components/responses/Forbidden" },
           "404": { "$ref": "#/components/responses/NotFound" },
           "409": { "$ref": "#/components/responses/Conflict" },
-          "422": { "$ref": "#/components/responses/InvalidRequest" }
+          "422": { "$ref": "#/components/responses/InvalidRequest" },
+          "500": { "$ref": "#/components/responses/InternalError" },
+          "503": { "$ref": "#/components/responses/ServiceUnavailable" }
         }
       }
     },
@@ -186,7 +200,10 @@
             }
           },
           "401": { "$ref": "#/components/responses/Unauthorized" },
-          "404": { "$ref": "#/components/responses/NotFound" }
+          "403": { "$ref": "#/components/responses/Forbidden" },
+          "404": { "$ref": "#/components/responses/NotFound" },
+          "500": { "$ref": "#/components/responses/InternalError" },
+          "503": { "$ref": "#/components/responses/ServiceUnavailable" }
         }
       }
     },
@@ -198,7 +215,7 @@
         "parameters": [{ "$ref": "#/components/parameters/CoordinationId" }],
         "responses": {
           "200": {
-            "description": "Authorized refund token or private expiry-recovery material",
+            "description": "Authorized refund token or private expiry-recovery material when no dispute or fork freezes delivery",
             "content": {
               "application/json": {
                 "schema": { "$ref": "#/components/schemas/RefundToken" }
@@ -206,8 +223,11 @@
             }
           },
           "401": { "$ref": "#/components/responses/Unauthorized" },
+          "403": { "$ref": "#/components/responses/Forbidden" },
           "404": { "$ref": "#/components/responses/NotFound" },
-          "409": { "$ref": "#/components/responses/Conflict" }
+          "409": { "$ref": "#/components/responses/Conflict" },
+          "500": { "$ref": "#/components/responses/InternalError" },
+          "503": { "$ref": "#/components/responses/ServiceUnavailable" }
         }
       }
     },
@@ -232,9 +252,9 @@
   "components": {
     "securitySchemes": {
       "nip98": {
-        "type": "http",
-        "scheme": "bearer",
-        "bearerFormat": "NIP-98",
+        "type": "apiKey",
+        "in": "header",
+        "name": "Authorization",
         "description": "Authorization: Nostr <base64 kind-27235 event>. The service verifies the request URL, HTTP method, payload hash when a body is present, timestamp, and signer."
       }
     },
@@ -253,6 +273,22 @@
     "responses": {
       "Unauthorized": {
         "description": "NIP-98 authentication failed",
+        "content": {
+          "application/json": {
+            "schema": { "$ref": "#/components/schemas/Error" }
+          }
+        }
+      },
+      "Forbidden": {
+        "description": "The authenticated signer is not permitted to perform this operation",
+        "content": {
+          "application/json": {
+            "schema": { "$ref": "#/components/schemas/Error" }
+          }
+        }
+      },
+      "RateLimited": {
+        "description": "Quote creation quota exceeded",
         "content": {
           "application/json": {
             "schema": { "$ref": "#/components/schemas/Error" }
@@ -282,6 +318,22 @@
             "schema": { "$ref": "#/components/schemas/Error" }
           }
         }
+      },
+      "InternalError": {
+        "description": "Unexpected internal failure with details redacted",
+        "content": {
+          "application/json": {
+            "schema": { "$ref": "#/components/schemas/Error" }
+          }
+        }
+      },
+      "ServiceUnavailable": {
+        "description": "A required relay, mint, Lightning service, or durable store is unavailable",
+        "content": {
+          "application/json": {
+            "schema": { "$ref": "#/components/schemas/Error" }
+          }
+        }
       }
     },
     "schemas": {
@@ -290,8 +342,22 @@
         "additionalProperties": false,
         "required": ["category", "coordination_id"],
         "properties": {
-          "category": { "type": "string" },
-          "coordination_id": { "type": ["string", "null"] }
+          "category": {
+            "type": "string",
+            "enum": [
+              "request_unauthorized",
+              "request_forbidden",
+              "rate_limited",
+              "coordination_not_found",
+              "content_invalid",
+              "custody_conflict",
+              "service_unavailable"
+            ]
+          },
+          "coordination_id": {
+            "type": ["string", "null"],
+            "pattern": "^[0-9a-f]{64}$"
+          }
         }
       },
       "QuoteRequest": {
@@ -436,6 +502,7 @@
           "token": {
             "type": "string",
             "minLength": 1,
+            "maxLength": 262144,
             "description": "Raw Cashu token. Private and never returned by status endpoints."
           }
         }
@@ -457,7 +524,11 @@
             "required": ["type", "invoice"],
             "properties": {
               "type": { "const": "bolt11" },
-              "invoice": { "type": "string", "minLength": 1 }
+              "invoice": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 8192
+              }
             }
           }
         ]
@@ -465,7 +536,12 @@
       "CoordinationStatus": {
         "type": "object",
         "additionalProperties": false,
-        "required": ["coordination_id", "public_state", "custody_overlay"],
+        "required": [
+          "coordination_id",
+          "public_state",
+          "custody_overlay",
+          "fork"
+        ],
         "properties": {
           "coordination_id": { "$ref": "#/components/schemas/EventId" },
           "public_state": { "type": "string" },
@@ -477,6 +553,25 @@
               "expired_spent_unattributed",
               "settlement_unfulfillable",
               null
+            ]
+          },
+          "fork": {
+            "oneOf": [
+              { "type": "null" },
+              {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["predecessor", "branches"],
+                "properties": {
+                  "predecessor": { "$ref": "#/components/schemas/EventId" },
+                  "branches": {
+                    "type": "array",
+                    "minItems": 2,
+                    "uniqueItems": true,
+                    "items": { "$ref": "#/components/schemas/EventId" }
+                  }
+                }
+              }
             ]
           }
         }
@@ -490,7 +585,7 @@
           "kind": {
             "type": "string",
             "enum": ["authorized_refund", "expired_recovery_material"],
-            "description": "expired_recovery_material is private custody recovery and does not assert or authorize core/refund."
+            "description": "expired_recovery_material is private custody recovery, is withheld during an active dispute or fork, and does not assert or authorize core/refund."
           },
           "token": { "type": "string", "minLength": 1 }
         }

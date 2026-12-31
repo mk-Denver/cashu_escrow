@@ -8,7 +8,7 @@
   "servers": [
     {
       "url": "https://escrow.example.com",
-      "description": "Descriptor service.base_url. Clients MUST call this prefix."
+      "description": "Operation prefix from SERVICE_BASE_URL. Clients MUST call this prefix."
     }
   ],
   "x-pontmore-contract": "pontmore/escrow-http@1",

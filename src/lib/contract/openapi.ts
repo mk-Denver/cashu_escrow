@@ -14,7 +14,7 @@ export function buildOpenApiDocument(baseUrl: string): Record<string, unknown> {
       {
         url: baseUrl,
         description:
-          'Descriptor service.base_url. Clients MUST call this prefix.',
+          'Operation prefix from SERVICE_BASE_URL. Clients MUST call this prefix.',
       },
     ],
     'x-pontmore-contract': CONTRACT_ID,
